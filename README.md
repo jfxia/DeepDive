@@ -120,7 +120,7 @@ To reload after editing the linked local checkout, re-enable the `deepdive` plug
 
 ### Marketplace submission
 
-The curated community catalog entry for this plugin lives in [marketplace/jfxia__DeepDive.yml](marketplace/jfxia__DeepDive.yml). A merged entry to [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) is the source for [awesome-dsh-plugin.com](https://awesome-dsh-plugin.com), the dsh-market plugin, and the Discover index derived from it. The pull request URL is recorded in [marketplace/SUBMISSION.md](marketplace/SUBMISSION.md) once opened.
+The curated community catalog entry for this plugin lives in [marketplace/jfxia__DeepDive.yml](marketplace/jfxia__DeepDive.yml). It was submitted as [awesome-dsh-plugin PR #25096](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/25096); a merged entry is the source for [awesome-dsh-plugin.com](https://awesome-dsh-plugin.com), the dsh-market plugin, and the Discover index derived from it. Submission status is recorded in [marketplace/SUBMISSION.md](marketplace/SUBMISSION.md).
 
 ## Development
 

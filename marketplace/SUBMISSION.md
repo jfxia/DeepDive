@@ -1,6 +1,6 @@
 # Marketplace submission record
 
-Status: prepared; PR not opened yet.
+Status: pull request opened on 2026-12-21; pending checks and maintainer review.
 
 - Target catalog: `awesome-dsh-plugin/awesome-dsh-plugin`
 - Entry path: `data/plugins/jfxia__DeepDive.yml`
@@ -8,6 +8,8 @@ Status: prepared; PR not opened yet.
 - PR body: [PR_BODY.md](PR_BODY.md)
 - Repository: <https://github.com/jfxia/DeepDive>
 - Public release: <https://github.com/jfxia/DeepDive/releases/tag/v1.0.0>
-- Pull request: pending
+- Pull request: <https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/25096>
+
+The repository was created on 2026-12-21. The catalog's submission gate requires a repository to be at least one day old, so the PR is expected to remain blocked on that age check until 2026-12-22 (UTC); the gate is documented to re-run automatically when its snapshot becomes stale. No catalog listing should be assumed until the PR is merged and the generated index has refreshed.
 
 The catalog is consumed by awesome-dsh-plugin.com, dsh-market, and the Discover index derived from them. See the [publishing rules](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md) for the one-day repository age gate and review process.
