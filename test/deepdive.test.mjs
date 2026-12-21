@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { engineMain } from '../src/engine.mjs';
-import { formatFailure, formatSuccess } from '../src/format.mjs';
+import { startLocalBridge } from '../src/bridge.mjs';
+import { formatFailure, formatPilotFailure, formatPilotSuccess, formatSuccess } from '../src/format.mjs';
 import { DEFAULTS, DeepDiveInputError, normalizePlan } from '../src/plan.mjs';
 import { createDeepDiveTool } from '../src/plugin.mjs';
-import { PAYLOAD_MARKER, buildProgram, extractPayload } from '../src/program.mjs';
+import { pilotMain } from '../src/pilot-engine.mjs';
+import { buildPilotPrompt, createPilotPolicy, extractJsonObject, interpretPilotDecision, normalizePilotArgs } from '../src/pilot-host.mjs';
+import { PAYLOAD_MARKER, buildPilotProgram, buildProgram, extractPayload } from '../src/program.mjs';
 import { createMockCua } from './mock-cua.mjs';
 
 async function run(args, mockOptions) {
@@ -598,4 +601,300 @@ test('formatting remains readable with no steps and no optional evidence', () =>
   const failure = formatFailure({ error: { code: 'X', message: 'broken' }, window: undefined, steps: [], stats: {}, timing: {} });
   assert.match(failure, /DeepDive failed before the first step \[X\]: broken/);
   assert.match(failure, /Window: \(not selected\)/);
+});
+
+function createDualWindowSession() {
+  const first = createMockCua();
+  const second = createMockCua();
+  second.state.windows = [{
+    windowId: 'mock-2', title: 'Second Fixture', bounds: { x: 30, y: 40, width: 800, height: 600 }, isOnScreen: true,
+  }];
+  second.win.windowId = 'mock-2';
+  const app = {
+    appHandle: 'dual-app',
+    async getWindows() { return [...first.state.windows, ...second.state.windows]; },
+    async getWindow(windowId) {
+      if (String(windowId) === 'mock-1') return first.win;
+      if (String(windowId) === 'mock-2') return second.win;
+      throw new Error(`unknown window ${windowId}`);
+    },
+  };
+  const cua = {
+    async getCapabilities() { return first.state.capabilities; },
+    async getApp() { return app; },
+  };
+  return { cua, first, second, app };
+}
+
+test('named windows keep independent trees and switch implicitly from each step', async () => {
+  const session = createDualWindowSession();
+  const plan = normalizePlan(base([
+    { op: 'click', name: 'increment primary', target: { automationId: 'increment' } },
+    { op: 'click', name: 'increment second', window: 'second', target: { automationId: 'increment' } },
+    { op: 'click', name: 'increment second again', window: 'second', target: { automationId: 'increment' } },
+    { op: 'expect', until: { text: 'Count: 1' } },
+    { op: 'expect', window: 'second', until: { text: 'Count: 2' } },
+    { op: 'observe', name: 'second evidence', window: 'second', show: true, include: 'Count:' },
+    { op: 'click', name: 'increment primary again', target: { automationId: 'increment' } },
+    { op: 'observe', name: 'second final evidence', window: 'second', show: true, include: 'Count:' },
+  ], {
+    window: 'DeepDive Fixture',
+    windows: { second: { window: 'Second Fixture' } },
+  }));
+  assert.equal(plan.windows.second.window, 'Second Fixture');
+  const outcome = await engineMain(session.cua, plan, () => {});
+  const { payload } = outcome;
+  assert.equal(payload.ok, true, JSON.stringify(payload.error));
+  assert.equal(session.first.state.count, 2);
+  assert.equal(session.second.state.count, 2);
+  assert.equal(payload.window.title, 'DeepDive Fixture');
+  assert.deepEqual(payload.windows.map(item => item.name), ['main', 'second']);
+  assert.equal(payload.windows[1].title, 'Second Fixture');
+  assert.equal(payload.steps[1].window, 'second');
+  assert.equal(payload.stats.windowsUsed, 2);
+  assert.ok(payload.observation.lines.some(line => line.includes('Count: 2')));
+  assert.equal(payload.observation.lines.some(line => line.includes('Count: 1')), false);
+  const formatted = formatSuccess(payload);
+  assert.match(formatted, /click \[window:second\] \[increment second\]/);
+  assert.match(formatted, /2 windows/);
+});
+
+test('named window arguments are validated before any CUA dispatch', () => {
+  assert.throws(() => normalizePlan(base([{ op: 'observe', window: 'missing' }])), /unknown target "missing"/);
+  assert.throws(() => normalizePlan(base([{ op: 'observe' }], { windows: { main: { window: 'Other' } } })), /name "main" is reserved/);
+  assert.throws(() => normalizePlan(base([{ op: 'observe' }], { windows: { second: {} } })), /needs app, window, or both/);
+  assert.throws(() => normalizePlan(base([{ op: 'observe', window: '1bad' }])), /must be "main"/);
+  const plan = normalizePlan(base([{ op: 'observe', window: 'second' }], {
+    windows: { second: { app: 'other-app', window: { title: 'Other Window' } } },
+  }));
+  assert.deepEqual(plan.windows.second, { app: 'other-app', window: { title: 'Other Window' } });
+  assert.throws(() => normalizePlan(base([{ op: 'observe' }], { vision: 'maybe' })), /vision/);
+});
+
+test('vision fallback clicks OCR coordinates only after the accessibility locator misses', async () => {
+  const mock = createMockCua();
+  let bridgeCalls = 0;
+  const bridge = await startLocalBridge(async (url, body) => {
+    assert.equal(url, '/vision/ocr');
+    bridgeCalls += 1;
+    assert.equal(body.path, 'mock-screenshot.png');
+    return {
+      ok: true, language: 'en', width: 800, height: 600,
+      lines: [{
+        text: 'Vlsual Only', x: 100, y: 40, width: 105, height: 24,
+        words: [
+          { text: 'Vlsual', x: 100, y: 40, width: 60, height: 24 },
+          { text: 'Only', x: 165, y: 40, width: 40, height: 24 },
+        ],
+      }],
+    };
+  });
+  try {
+    const plan = normalizePlan(base([
+      { op: 'click', target: 'Visual Only' },
+      { op: 'observe', show: true },
+    ], { locateTimeoutMs: 120, pollMs: 20 }));
+    plan.visionBridge = { url: bridge.url, token: bridge.token };
+    const outcome = await engineMain(mock.cua, plan, () => {});
+    assert.equal(outcome.payload.ok, true, JSON.stringify(outcome.payload.error));
+    assert.equal(bridgeCalls, 1);
+    assert.equal(outcome.payload.steps[0].via, 'vision-click');
+    assert.match(outcome.payload.steps[0].detail, /OCR "Vlsual Only" @ \(153,52\)/);
+    assert.equal(outcome.payload.stats.visionCalls, 1);
+    assert.equal(outcome.payload.stats.visionHits, 1);
+    assert.ok(outcome.payload.timing.visionMs >= 0);
+    assert.ok(outcome.payload.steps[0].timing.visionMs >= 0);
+    const click = mock.state.log.find(entry => entry.op === 'click');
+    assert.deepEqual(click.id, [153, 52]);
+    const formatted = formatSuccess(outcome.payload);
+    assert.match(formatted, /vision-click → OCR/);
+    assert.match(formatted, /1 OCR fallback/);
+  } finally {
+    await bridge.close();
+  }
+
+  const disabled = await run(base([{ op: 'click', target: 'Visual Only' }], { vision: 'off', locateTimeoutMs: 120, pollMs: 20 }));
+  assert.equal(disabled.payload.ok, false);
+  assert.equal(disabled.payload.error.code, 'LOCATOR_NOT_FOUND');
+  assert.equal(disabled.payload.stats.visionCalls, 0);
+  assert.equal(disabled.state.log.some(entry => entry.op === 'getScreenshot'), false);
+});
+
+function createFakeLlm(replies) {
+  const calls = [];
+  return {
+    calls,
+    llm: {
+      stream(options) {
+        calls.push(options);
+        const reply = replies.shift();
+        if (reply === undefined) throw new Error('fake LLM has no queued reply');
+        return (async function* () {
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield { type: 'text-delta', index: 0, text: reply };
+          yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        })();
+      },
+    },
+  };
+}
+
+test('deepdive_pilot arguments and decision parser reuse bounded plan validation', () => {
+  const plan = normalizePilotArgs({ description: 'Pilot fixture', goal: 'Increment and save', app: 'mock-app' });
+  assert.equal(plan.maxSteps, 16);
+  assert.equal(plan.maxModelCalls, 8);
+  assert.equal(plan.observeLimit, 100);
+  assert.equal(plan.timeoutMs, 120000);
+  assert.equal(plan.vision, 'auto');
+  assert.equal(plan.windows, undefined);
+  assert.throws(() => normalizePilotArgs({ description: 'x', goal: '', app: 'mock-app' }), /goal/);
+  assert.throws(() => normalizePilotArgs({ description: 'x', goal: 'y', app: 'mock-app', maxSteps: 41 }), /maxSteps/);
+  assert.throws(() => normalizePilotArgs({ description: 'x', goal: 'y', app: 'mock-app', surprise: true }), /unknown field/);
+  assert.throws(() => normalizePilotArgs({ description: 'x', goal: 'y', app: 'mock-app', windows: { second: {} } }), /app, window, or both/);
+
+  const fenced = extractJsonObject('I will do it.\n```json\n{"thought":"go","actions":[]}\n```');
+  assert.equal(fenced.thought, 'go');
+  assert.throws(() => extractJsonObject('no object here'), /valid JSON object/);
+  const action = interpretPilotDecision('{"thought":"fill it","actions":[{"op":"fill","target":"Name","text":"Ada","advance":"tab"}]}', plan, 4);
+  assert.equal(action.kind, 'actions');
+  assert.equal(action.actions[0].advance, 'tab');
+  assert.throws(() => interpretPilotDecision('{"actions":[]}', plan), /1–6 steps/);
+  assert.throws(() => interpretPilotDecision(`{"actions":[${Array.from({ length: 7 }, () => '{"op":"observe"}').join(',')}]}`, plan), /1–6 steps/);
+  assert.throws(() => interpretPilotDecision('{"actions":[{"op":"click","target":"Go"}]}', plan, 0), /only 0 step/);
+  assert.throws(() => interpretPilotDecision('{"actions":[{"op":"click","window":"unknown","target":"Go"}]}', plan), /unknown target "unknown"/);
+  const done = interpretPilotDecision('{"thought":"done","done":true,"success":true,"summary":"Count is 1","evidence":"Count: 1"}', plan);
+  assert.equal(done.kind, 'done');
+  assert.equal(done.success, true);
+});
+
+test('pilot policy streams internal decisions, validates actions, accumulates usage, and finishes', async () => {
+  const plan = normalizePilotArgs({ description: 'Pilot policy', goal: 'Click Increment once', app: 'mock-app', maxSteps: 3, maxModelCalls: 4 });
+  const fake = createFakeLlm([
+    'Here is my plan:\n```json\n{"thought":"Increment the counter","actions":[{"op":"click","target":{"automationId":"increment"}}]}\n```',
+    '{"thought":"The counter now reads one","done":true,"success":true,"summary":"Incremented once","evidence":"Count: 1"}',
+  ]);
+  const policy = createPilotPolicy({ ctx: { llm: fake.llm }, plan, selection: { provider: 'fake-provider', model: 'fake-model' }, signal: new AbortController().signal });
+  const observation = {
+    observation: { window: { id: 'w1', title: 'DeepDive Fixture' }, windows: [], text: { nodeCount: 3, lines: ['- Button "Increment" automationId="increment"'], omitted: 0 } },
+    remainingMs: 60000,
+  };
+  const first = await policy.handle(observation);
+  assert.equal(first.type, 'actions');
+  assert.equal(first.actions[0].target.automationId, 'increment');
+  assert.equal(policy.state.modelCalls, 1);
+  assert.equal(policy.state.stepsCommitted, 1);
+  assert.equal(fake.calls[0].provider, 'fake-provider');
+  assert.match(fake.calls[0].system, /DeepDive Pilot/);
+  assert.match(fake.calls[0].messages[0].content[0].text, /Click Increment once/);
+  assert.match(fake.calls[0].messages[0].content[0].text, /Button "Increment"/);
+
+  const second = await policy.handle({
+    ...observation,
+    lastResult: { ok: true, steps: [{ op: 'click', ms: 8, detail: 'invoke → Button "Increment"' }] },
+  });
+  assert.equal(second.type, 'done');
+  assert.equal(second.success, true);
+  assert.equal(second.evidence, 'Count: 1');
+  assert.equal(policy.state.modelCalls, 2);
+  assert.equal(policy.state.done, true);
+  assert.equal(policy.state.history[0].result.ok, true);
+  assert.match(fake.calls[1].messages[0].content[0].text, /result: ok=true/);
+  assert.deepEqual(policy.state.usage, { inputTokens: 20, outputTokens: 10, totalTokens: 30 });
+
+  const prompt = buildPilotPrompt(plan, policy.state, { ...observation, remainingMs: 1234 }, { finalCall: true });
+  assert.match(prompt, /THIS IS THE FINAL MODEL CALL/);
+  assert.match(prompt, /BUDGET: stepsReserved=1\/3/);
+});
+
+test('pilot policy retries malformed JSON and refuses final-call action-only replies', async () => {
+  const plan = normalizePilotArgs({ description: 'Pilot retry', goal: 'Click Go', app: 'mock-app', maxSteps: 3, maxModelCalls: 4 });
+  const fake = createFakeLlm([
+    'I forgot the required JSON.',
+    '{"thought":"go","actions":[{"op":"click","target":"Go"}]}',
+  ]);
+  const policy = createPilotPolicy({ ctx: { llm: fake.llm }, plan, selection: { provider: 'fake', model: 'fake' }, signal: new AbortController().signal });
+  const body = { observation: { window: { id: 'w', title: 'Demo' }, windows: [], text: { nodeCount: 1, lines: ['- Button "Go"'], omitted: 0 } }, remainingMs: 60000 };
+  const reply = await policy.handle(body);
+  assert.equal(reply.type, 'actions');
+  assert.equal(policy.state.modelCalls, 2);
+  assert.match(fake.calls[1].messages[0].content[0].text, /CORRECTION:/);
+
+  const lastPlan = normalizePilotArgs({ description: 'Pilot final', goal: 'Click Go', app: 'mock-app', maxSteps: 3, maxModelCalls: 1 });
+  const lastFake = createFakeLlm(['{"thought":"go","actions":[{"op":"click","target":"Go"}]}']);
+  const lastPolicy = createPilotPolicy({ ctx: { llm: lastFake.llm }, plan: lastPlan, selection: { provider: 'fake', model: 'fake' }, signal: new AbortController().signal });
+  const refused = await lastPolicy.handle(body);
+  assert.equal(refused.type, 'fail');
+  assert.match(refused.message, /final model call/);
+  assert.equal(lastPolicy.state.stepsCommitted, 0);
+  assert.equal(lastPolicy.state.modelCalls, 1);
+});
+
+test('pilotMain runs the observe-decide-act loop inside one program and reports a completed goal', async () => {
+  const mock = createMockCua();
+  const requests = [];
+  const bridge = await startLocalBridge(async (url, body) => {
+    assert.equal(url, '/pilot/decide');
+    requests.push(body);
+    if (requests.length === 1) {
+      assert.ok(body.observation.text.lines.some(line => line.includes('Increment')));
+      return { type: 'actions', actions: [{ op: 'click', target: { automationId: 'increment' } }] };
+    }
+    assert.equal(body.lastResult.ok, true);
+    assert.equal(body.lastResult.steps.length, 1);
+    return { type: 'done', success: true, summary: 'Incremented once', evidence: 'Count: 1' };
+  });
+  try {
+    const plan = normalizePilotArgs({
+      description: 'Pilot loop', goal: 'Increment once', app: 'mock-app', maxSteps: 3, maxModelCalls: 3, vision: 'off', locateTimeoutMs: 100, pollMs: 20,
+    });
+    plan.bridge = { url: bridge.url, token: bridge.token };
+    const outcome = await pilotMain(mock.cua, plan, () => {}, engineMain);
+    assert.equal(outcome.payload.ok, true, JSON.stringify(outcome.payload.error));
+    assert.equal(outcome.payload.status, 'done');
+    assert.equal(outcome.payload.summary, 'Incremented once');
+    assert.equal(outcome.payload.evidence, 'Count: 1');
+    assert.equal(mock.state.count, 1);
+    assert.equal(outcome.payload.steps.length, 1);
+    assert.equal(outcome.payload.steps[0].op, 'click');
+    assert.equal(requests.length, 2);
+    assert.ok(requests[0].remainingMs > 0);
+    const formatted = formatPilotSuccess(outcome.payload, { policy: { modelCalls: 2, usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 }, history: [] }, hostElapsedMs: 500 });
+    assert.match(formatted, /DeepDive Pilot completed/);
+    assert.match(formatted, /2 internal model call/);
+    assert.match(formatted, /Evidence: Count: 1/);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('pilotMain surfaces a blocked decision and failed action results to the next decision', async () => {
+  const mock = createMockCua();
+  let calls = 0;
+  const bridge = await startLocalBridge(async (url, body) => {
+    calls += 1;
+    if (calls === 1) return { type: 'actions', actions: [{ op: 'click', target: 'Missing target' }] };
+    assert.equal(body.lastResult.ok, false);
+    assert.equal(body.lastResult.error.code, 'LOCATOR_NOT_FOUND');
+    return { type: 'done', success: false, summary: 'The target is not available' };
+  });
+  try {
+    const plan = normalizePilotArgs({
+      description: 'Pilot blocked', goal: 'Click a missing target', app: 'mock-app', maxSteps: 3, maxModelCalls: 3, vision: 'off', locateTimeoutMs: 100, pollMs: 20,
+    });
+    plan.bridge = { url: bridge.url, token: bridge.token };
+    const outcome = await pilotMain(mock.cua, plan, () => {}, engineMain);
+    assert.equal(outcome.payload.ok, false);
+    assert.equal(outcome.payload.status, 'blocked');
+    assert.equal(outcome.payload.error.code, 'PILOT_BLOCKED');
+    assert.equal(outcome.payload.steps.length, 0);
+    const formatted = formatPilotFailure(outcome.payload, { policy: { modelCalls: 2, usage: {}, history: [] } });
+    assert.match(formatted, /DeepDive Pilot blocked \[PILOT_BLOCKED\]/);
+    assert.match(formatted, /The target is not available/);
+  } finally {
+    await bridge.close();
+  }
+  const code = buildPilotProgram({ description: 'serialize pilot' });
+  assert.match(code, /const __deepdivePilot/);
+  assert.ok(code.includes(PAYLOAD_MARKER));
 });

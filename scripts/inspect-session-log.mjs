@@ -46,6 +46,7 @@ const events = text.split(/\r?\n/).filter(Boolean).map((line, index) => {
 const roots = new Map();
 const dispatches = new Map();
 const deepdiveCalls = [];
+const DEEPDIVE_ROOT_NAMES = new Set(['deepdive_run', 'deepdive_pilot']);
 let deepdiveDispatches = 0;
 let orphanDispatches = 0;
 
@@ -54,7 +55,7 @@ for (const record of events) {
   const data = record.data ?? record;
   if (type === 'tool/call') {
     roots.set(data.callId, data.name);
-    if (data.name === 'deepdive_run') deepdiveCalls.push(data.callId);
+    if (DEEPDIVE_ROOT_NAMES.has(data.name)) deepdiveCalls.push({ callId: data.callId, name: data.name });
   }
   if (type === 'tool/ptc-dispatch-start') dispatches.set(data.subCallId, data);
 }
@@ -63,7 +64,7 @@ for (const record of events) {
   const data = record.data ?? record;
   if (type !== 'tool/ptc-dispatch' && type !== 'tool/ptc-dispatch-start') continue;
   const rootName = roots.get(data.rootCallId);
-  if (rootName === 'deepdive_run') deepdiveDispatches += 1;
+  if (DEEPDIVE_ROOT_NAMES.has(rootName)) deepdiveDispatches += 1;
   const parent = data.parentCallId;
   const valid = rootName !== undefined && (parent === data.rootCallId || dispatches.has(parent));
   if (!valid) {
@@ -76,6 +77,9 @@ for (const record of events) counts.set(record.type, (counts.get(record.type) ??
 console.log(JSON.stringify({
   events: events.length,
   deepdiveCalls: deepdiveCalls.length,
+  deepdiveCallKinds: Object.fromEntries(
+    [...new Set(deepdiveCalls.map(call => call.name))].map(name => [name, deepdiveCalls.filter(call => call.name === name).length]),
+  ),
   deepdiveDispatches,
   ptcDispatchStarts: dispatches.size,
   orphanDispatches,

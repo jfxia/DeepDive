@@ -1,5 +1,6 @@
 /** Serialize the DeepDive engine into a cua_run_code program and read its result. */
 import { engineMain } from './engine.mjs';
+import { pilotMain } from './pilot-engine.mjs';
 
 export const PAYLOAD_MARKER = '__DEEPDIVE_RESULT_V1__:';
 
@@ -21,6 +22,21 @@ export function buildProgram(plan) {
     'await (async () => {',
     `  const __deepdiveEngine = (${source});`,
     `  const __deepdiveOut = await __deepdiveEngine(cua, ${jsLiteral(plan)}, inspect);`,
+    '  for (const __deepdiveImage of __deepdiveOut.images) inspect(__deepdiveImage);',
+    `  inspect(${jsLiteral(PAYLOAD_MARKER)} + JSON.stringify(__deepdiveOut.payload));`,
+    '})();',
+  ].join('\n');
+}
+
+/** Build the single cua_run_code program that hosts a bounded pilot loop. */
+export function buildPilotProgram(plan) {
+  const engineSource = engineMain.toString();
+  const pilotSource = pilotMain.toString();
+  return [
+    'await (async () => {',
+    `  const __deepdiveEngine = (${engineSource});`,
+    `  const __deepdivePilot = (${pilotSource});`,
+    `  const __deepdiveOut = await __deepdivePilot(cua, ${jsLiteral(plan)}, inspect, __deepdiveEngine);`,
     '  for (const __deepdiveImage of __deepdiveOut.images) inspect(__deepdiveImage);',
     `  inspect(${jsLiteral(PAYLOAD_MARKER)} + JSON.stringify(__deepdiveOut.payload));`,
     '})();',

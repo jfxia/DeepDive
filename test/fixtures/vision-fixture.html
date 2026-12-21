@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>DeepDive Vision Fixture</title>
+  <style>
+    body { font: 22px "Segoe UI", sans-serif; margin: 40px; color: #172033; background: #f7f9fc; }
+    h1 { font-size: 32px; margin: 0 0 24px; }
+    #status { font-size: 26px; font-weight: 600; margin: 24px 0; }
+    .visual-target {
+      display: inline-block; padding: 20px 34px; margin: 18px 0;
+      font: 700 34px "Segoe UI", sans-serif; color: #161616;
+      background: #ffd84d; border: 4px solid #161616; border-radius: 10px;
+      cursor: pointer; user-select: none;
+    }
+    .accessible-target { padding: 14px 26px; font: 600 24px "Segoe UI", sans-serif; }
+    #hint { max-width: 760px; color: #46536b; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>DeepDive Vision Fixture</h1>
+  <p id="status">Visual clicks: 0</p>
+  <div id="visual-target" class="visual-target" aria-hidden="true">Vision Target</div>
+  <div>
+    <button id="accessible-target" class="accessible-target" type="button">Accessible Button</button>
+  </div>
+  <p id="hint">The yellow control is intentionally hidden from the accessibility tree. It updates the accessible status text when clicked.</p>
+  <script>
+    let visualClicks = 0;
+    document.getElementById('visual-target').addEventListener('click', () => {
+      visualClicks += 1;
+      document.getElementById('status').textContent = `Visual clicks: ${visualClicks}`;
+    });
+    document.getElementById('accessible-target').addEventListener('click', () => {
+      document.getElementById('status').textContent = 'Accessible click: 1';
+    });
+  </script>
+</body>
+</html>

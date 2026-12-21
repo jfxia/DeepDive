@@ -27,6 +27,7 @@ export async function engineMain(cua, plan, inspect) {
     actionMs: 0,
     waitMs: 0,
     screenshotMs: 0,
+    visionMs: 0,
     actionsByKind: {},
   });
   const state = {
@@ -47,6 +48,11 @@ export async function engineMain(cua, plan, inspect) {
     diffArmed: false,
     eventWaits: 0,
     appSelectMs: 0,
+    targets: new Map(),
+    activeName: undefined,
+    visionCalls: 0,
+    visionHits: 0,
+    visionMs: 0,
     actions: 0,
     actionMs: 0,
     actionStats: {},
@@ -111,6 +117,7 @@ export async function engineMain(cua, plan, inspect) {
       actionMs: state.actionMs,
       waitMs: state.waitMs,
       screenshotMs: state.screenshotMs,
+      visionMs: state.visionMs,
       actionsByKind,
     };
   }
@@ -124,6 +131,9 @@ export async function engineMain(cua, plan, inspect) {
       diffReads: state.diffReads,
       diffChanges: state.diffChanges,
       eventWaits: state.eventWaits,
+      windowsUsed: state.targets.size,
+      visionCalls: state.visionCalls,
+      visionHits: state.visionHits,
       waits: state.waits,
       screenshots: state.screenshots,
     };
@@ -137,6 +147,7 @@ export async function engineMain(cua, plan, inspect) {
       actionMs: state.actionMs,
       waitMs: state.waitMs,
       screenshotMs: state.screenshotMs,
+      visionMs: state.visionMs,
       fullReads: state.fullReads,
       diffReads: state.diffReads,
     };
@@ -150,6 +161,7 @@ export async function engineMain(cua, plan, inspect) {
       actionMs: state.actionMs - mark.actionMs,
       waitMs: state.waitMs - mark.waitMs,
       screenshotMs: state.screenshotMs - mark.screenshotMs,
+      visionMs: state.visionMs - mark.visionMs,
       fullReads: state.fullReads - mark.fullReads,
       diffReads: state.diffReads - mark.diffReads,
     };
@@ -388,6 +400,65 @@ export async function engineMain(cua, plan, inspect) {
     }
   }
 
+  function saveActiveTarget() {
+    if (state.activeName === undefined) return;
+    const target = state.targets.get(state.activeName);
+    if (target === undefined) return;
+    target.tree = state.tree;
+    target.elements = state.elements;
+    target.treeFresh = state.treeFresh;
+    target.diffArmed = state.diffArmed;
+  }
+
+  async function openTarget(name) {
+    const cfg = plan.windows?.[name];
+    if (cfg === undefined) {
+      const available = ['main', ...Object.keys(plan.windows ?? {})].join(', ');
+      throw err('WINDOW_TARGET_UNKNOWN', `Unknown window target ${JSON.stringify(name)}; available: ${available}`);
+    }
+    const appKey = cfg.app ?? plan.app;
+    const selectStarted = now();
+    let app;
+    try {
+      app = await cua.getApp(appKey);
+    } catch (error) {
+      throw err('APP_UNAVAILABLE', `Could not select app ${JSON.stringify(appKey)} for window target "${name}": ${error?.message ?? String(error)}`);
+    }
+    let windows;
+    try {
+      windows = await app.getWindows();
+    } catch (error) {
+      throw err('WINDOW_LIST_FAILED', `Could not list windows for window target "${name}" (${JSON.stringify(appKey)}): ${error?.message ?? String(error)}`);
+    }
+    let chosen;
+    try {
+      chosen = chooseWindow(windows, cfg.window);
+    } catch (error) {
+      throw err(error?.ddCode ?? 'WINDOW_ERROR', `Window target "${name}" (${JSON.stringify(appKey)}): ${error?.message ?? String(error)}`);
+    }
+    const win = await app.getWindow(chosen.windowId);
+    const window = { id: String(chosen.windowId), title: chosen.title ?? '', bounds: chosen.bounds ?? null };
+    state.appSelectMs += now() - selectStarted;
+    return { name, appKey, win, window, tree: '', elements: [], treeFresh: false, diffArmed: false };
+  }
+
+  async function useTarget(name) {
+    if (state.activeName === name) return;
+    saveActiveTarget();
+    let target = state.targets.get(name);
+    if (target === undefined) {
+      target = await openTarget(name);
+      state.targets.set(name, target);
+    }
+    state.activeName = name;
+    state.win = target.win;
+    state.window = target.window;
+    state.tree = target.tree;
+    state.elements = target.elements;
+    state.treeFresh = target.treeFresh;
+    state.diffArmed = target.diffArmed;
+  }
+
   async function readTree(options) {
     checkBudget();
     const opts = options ?? {};
@@ -493,10 +564,200 @@ export async function engineMain(cua, plan, inspect) {
       attempt += 1;
     }
     const needsDisambiguation = last.code === 'LOCATOR_AMBIGUOUS' || last.code === 'LOCATOR_INDEX';
-    throw err(last.code, `${last.message}${needsDisambiguation ? '' : ` within ${limit} ms`}`, {
+    let visionNote = '';
+    if (!needsDisambiguation && purpose === 'click' && plan.vision !== 'off' && plan.visionBridge !== undefined) {
+      try {
+        const visual = await visionLocate(locator);
+        if (visual.ok) return visual.element;
+        if (visual.ambiguous) {
+          throw err('LOCATOR_AMBIGUOUS', `${last.message} in the accessibility tree; OCR found ${visual.candidates.length} equally ranked visual matches, add nth or a more specific locator`, {
+            candidates: visual.candidates,
+          });
+        }
+        visionNote = `; visual fallback: ${visual.reason}`;
+      } catch (error) {
+        if (error?.ddCode === 'LOCATOR_AMBIGUOUS') throw error;
+        visionNote = `; visual fallback failed: ${clip(error?.message ?? String(error), 280)}`;
+      }
+    }
+    throw err(last.code, `${last.message}${needsDisambiguation ? '' : ` within ${limit} ms`}${visionNote}`, {
       candidates: last.candidates.map(candidate => candidate.summary),
       locator,
     });
+  }
+
+  function levenshtein(left, right) {
+    const a = Array.from(left);
+    const b = Array.from(right);
+    if (a.length === 0) return b.length;
+    if (b.length === 0) return a.length;
+    let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= a.length; i++) {
+      const current = [i];
+      for (let j = 1; j <= b.length; j++) {
+        current[j] = Math.min(
+          previous[j] + 1,
+          current[j - 1] + 1,
+          previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+        );
+      }
+      previous = current;
+    }
+    return previous[b.length];
+  }
+
+  function ocrQuery(locator) {
+    if (typeof locator === 'string') return { text: locator, match: 'contains', caseSensitive: false };
+    if (locator.action !== undefined) return null;
+    const text = locator.name ?? locator.text;
+    if (text === undefined) return null;
+    return {
+      text,
+      match: locator.match ?? 'contains',
+      caseSensitive: locator.caseSensitive === true,
+      ...(locator.nth === undefined ? {} : { nth: locator.nth }),
+    };
+  }
+
+  function ocrScore(text, query) {
+    const direct = matchesField(text, query.text, query.match, query.caseSensitive);
+    if (direct !== null) return direct;
+    if (query.match === 'regex') return null;
+    const left = normalize(text);
+    const right = normalize(query.text);
+    if (left === '' || right === '') return null;
+    const leftCmp = query.caseSensitive ? left : left.toLowerCase();
+    const rightCmp = query.caseSensitive ? right : right.toLowerCase();
+    const shorter = Math.min(Array.from(leftCmp).length, Array.from(rightCmp).length);
+    const maxDistance = shorter <= 2 ? 0 : shorter <= 8 ? 1 : 2;
+    if (maxDistance > 0 && levenshtein(leftCmp, rightCmp) <= maxDistance) return 1.5;
+    return null;
+  }
+
+  async function visionLocate(locator) {
+    const query = ocrQuery(locator);
+    if (query === null) return { ok: false, reason: 'locator has no name/text usable for OCR' };
+    checkBudget();
+    const shotStarted = now();
+    let image;
+    try {
+      image = await state.win.getScreenshot();
+    } catch (error) {
+      throw err('VISION_FAILED', `could not capture a screenshot: ${error?.message ?? String(error)}`);
+    }
+    let response;
+    try {
+      response = await fetch(`${plan.visionBridge.url}/vision/ocr`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-deepdive-bridge': plan.visionBridge.token },
+        body: JSON.stringify({ path: image.path }),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (error) {
+      throw err('VISION_FAILED', `OCR bridge request failed: ${error?.message ?? String(error)}`);
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      throw err('VISION_FAILED', `OCR bridge returned non-JSON output (HTTP ${response.status})`);
+    }
+    state.visionMs += now() - shotStarted;
+    if (!response.ok || payload?.ok !== true) {
+      throw err('VISION_FAILED', payload?.error?.message ?? `OCR bridge returned HTTP ${response.status}`);
+    }
+    state.visionCalls += 1;
+    const lines = Array.isArray(payload.lines) ? payload.lines : [];
+    const candidates = [];
+    for (const line of lines) {
+      const rawWords = Array.isArray(line.words) && line.words.length > 0
+        ? line.words
+        : [{ text: line.text, x: line.x, y: line.y, width: line.width, height: line.height }];
+      const words = rawWords
+        .filter(word => word && typeof word.text === 'string' && word.text.trim() !== '' && typeof word.x === 'number')
+        .map(word => ({ text: word.text, x: word.x, y: word.y, width: word.width, height: word.height }));
+      for (let start = 0; start < words.length; start++) {
+        let joined = '';
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        let totalChars = 0;
+        for (let end = start; end < words.length && end < start + 6; end++) {
+          const word = words[end];
+          if (end > start) {
+            const gap = word.x - (words[end - 1].x + words[end - 1].width);
+            if (gap > Math.max(45, (words[end - 1].height ?? 14) * 3.5)) break;
+          }
+          joined += `${joined === '' ? '' : ' '}${word.text}`;
+          totalChars += word.text.length + (end > start ? 1 : 0);
+          if (totalChars > query.text.length + 24 && end > start) break;
+          minX = Math.min(minX, word.x);
+          minY = Math.min(minY, word.y);
+          maxX = Math.max(maxX, word.x + word.width);
+          maxY = Math.max(maxY, word.y + word.height);
+          const score = ocrScore(joined, query);
+          if (score !== null) {
+            candidates.push({
+              text: joined,
+              x: minX, y: minY, width: maxX - minX, height: maxY - minY,
+              score, order: candidates.length,
+            });
+          }
+        }
+      }
+    }
+    candidates.sort((left, right) => right.score - left.score || left.order - right.order);
+    const unique = [];
+    for (const candidate of candidates) {
+      if (!unique.some(existing => Math.abs(existing.x - candidate.x) < 3 && Math.abs(existing.y - candidate.y) < 3 && existing.text === candidate.text)) unique.push(candidate);
+    }
+    if (unique.length === 0) {
+      return { ok: false, reason: `OCR read ${lines.length} line(s) but found no match for ${JSON.stringify(clip(query.text, 80))}` };
+    }
+    const listed = unique.slice(0, 8).map(candidate =>
+      `OCR ${JSON.stringify(clip(candidate.text, 64))} @ (${Math.round(candidate.x + candidate.width / 2)},${Math.round(candidate.y + candidate.height / 2)})`);
+    let selected;
+    if (query.nth !== undefined) {
+      selected = unique[query.nth];
+      if (selected === undefined) {
+        return { ok: false, reason: `OCR found ${unique.length} match(es), so nth=${query.nth} does not exist`, ambiguous: true, candidates: listed };
+      }
+    } else {
+      const top = unique[0];
+      const tied = unique.filter(candidate => Math.abs(candidate.score - top.score) < 1e-9);
+      if (tied.length > 1) return { ok: false, ambiguous: true, candidates: listed, reason: 'OCR matches are ambiguous' };
+      selected = top;
+    }
+    const center = {
+      x: Math.round(selected.x + selected.width / 2),
+      y: Math.round(selected.y + selected.height / 2),
+    };
+    state.visionHits += 1;
+    return {
+      ok: true,
+      element: {
+        index: -1,
+        id: `ocr:${center.x},${center.y}`,
+        role: 'OCR',
+        name: selected.text,
+        value: undefined,
+        automationId: undefined,
+        helpText: undefined,
+        patterns: [],
+        bounds: { x: selected.x, y: selected.y, width: selected.width, height: selected.height },
+        disabled: false,
+        focused: false,
+        selected: false,
+        expanded: undefined,
+        valueWritable: false,
+        indent: 0,
+        line: `OCR ${JSON.stringify(selected.text)} @ (${center.x},${center.y})`,
+        raw: '',
+        virtual: true,
+        center,
+      },
+    };
   }
 
   function waitConditionSummary(condition) {
@@ -754,7 +1015,13 @@ export async function engineMain(cua, plan, inspect) {
     const canInvoke = hasPattern(element, 'Invoke');
     let result;
     let via;
-    if (step.action !== undefined) {
+    if (element.virtual === true) {
+      if (step.action !== undefined || mode === 'invoke') {
+        throw err('VISION_INVOKE_UNSUPPORTED', 'A visual OCR fallback target can only be pointer-clicked, not invoked through a UIA pattern');
+      }
+      result = await timedNative('click', () => state.win.click([element.center.x, element.center.y], actionOpts(step)));
+      via = 'vision-click';
+    } else if (step.action !== undefined) {
       const dot = step.action.indexOf('.');
       const shortAction = dot > 0 ? step.action.slice(0, dot) : step.action;
       const map = { Expand: 'ExpandCollapse', Collapse: 'ExpandCollapse', Select: 'SelectionItem', SetValue: 'Value' };
@@ -777,7 +1044,10 @@ export async function engineMain(cua, plan, inspect) {
     dispatchOk(result, via);
     state.actions += 1;
     invalidate();
-    return { detail: `${via} → ${elementSummary(element)}`, via, element: elementSummary(element) };
+    const targetSummary = element.virtual === true
+      ? `${elementSummary(element)} @ (${element.center.x},${element.center.y})`
+      : elementSummary(element);
+    return { detail: `${via} → ${targetSummary}`, via, element: targetSummary };
   }
 
   function canSetValue(element) {
@@ -1035,6 +1305,8 @@ export async function engineMain(cua, plan, inspect) {
     });
     const elapsed = now() - readStarted;
     if (step.show === true) {
+      const limit = step.limit ?? 25;
+      const rawLimit = Math.max(30, limit);
       let lines;
       let omitted = 0;
       if (step.include !== undefined) {
@@ -1045,20 +1317,19 @@ export async function engineMain(cua, plan, inspect) {
           throw err('INVALID_PATTERN', `Invalid observe include regular expression: ${error.message}`);
         }
         const matched = state.tree.split('\n').filter(line => line.trim() !== '' && regex.test(line));
-        omitted = Math.max(0, matched.length - 25);
-        lines = matched.slice(0, 25).map(line => clip(line.trim().replace(/^-\s+/, ''), 280));
+        omitted = Math.max(0, matched.length - limit);
+        lines = matched.slice(0, limit).map(line => clip(line.trim().replace(/^-\s+/, ''), 280));
       } else {
         const all = state.tree.split('\n').filter(line => line.trim() !== '');
-        if (all.length <= 40) {
-          lines = all.map(line => clip(line.trim().replace(/^-\s+/, ''), 280));
-          omitted = Math.max(0, lines.length - 30);
-          if (lines.length > 30) lines = lines.slice(0, 30);
+        if (all.length <= Math.max(40, rawLimit)) {
+          lines = all.slice(0, rawLimit).map(line => clip(line.trim().replace(/^-\s+/, ''), 280));
+          omitted = Math.max(0, all.length - rawLimit);
         } else {
           const actionable = state.elements.filter(element => element.patterns.some(pattern =>
             ['Invoke', 'Value', 'Toggle', 'SelectionItem', 'ExpandCollapse', 'Scroll'].includes(pattern))
             || (element.name && !['Other', 'Group', 'Pane', 'Custom'].includes(element.role)));
-          omitted = Math.max(0, actionable.length - 25);
-          lines = actionable.slice(0, 25).map(elementSummary);
+          omitted = Math.max(0, actionable.length - limit);
+          lines = actionable.slice(0, limit).map(elementSummary);
         }
       }
       state.lastObservation = {
@@ -1154,6 +1425,11 @@ export async function engineMain(cua, plan, inspect) {
     state.window = { id: String(chosen.windowId), title: chosen.title ?? '', bounds: chosen.bounds ?? null };
     state.win = await app.getWindow(chosen.windowId);
     payload.window = { id: state.window.id, title: state.window.title };
+    state.targets.set('main', {
+      name: 'main', appKey: plan.app, win: state.win, window: state.window,
+      tree: '', elements: [], treeFresh: false, diffArmed: false,
+    });
+    state.activeName = 'main';
     state.appSelectMs = now() - appStarted;
     for (let index = 0; index < plan.steps.length; index++) {
       const step = plan.steps[index];
@@ -1161,20 +1437,25 @@ export async function engineMain(cua, plan, inspect) {
       state.stepNo = index + 1;
       checkBudget();
       const mark = timingMark();
+      const targetName = step.window ?? 'main';
+      await useTarget(targetName);
       const info = await runStep(step);
       const delta = timingDelta(mark);
       payload.steps.push({
         n: index + 1,
         op: step.op,
+        window: targetName,
         ...(step.name === undefined ? {} : { name: step.name }),
         ms: delta.ms,
         timing: delta,
         ...info,
       });
+      saveActiveTarget();
     }
     currentStep = undefined;
     payload.ok = true;
     payload.observation = state.lastObservation;
+    payload.windows = [...state.targets.values()].map(target => ({ name: target.name, id: target.window.id, title: target.window.title }));
     payload.stats = makeStats();
     payload.timing = makeTiming(started);
   } catch (error) {
@@ -1183,7 +1464,7 @@ export async function engineMain(cua, plan, inspect) {
     payload.error = {
       code: error?.ddCode ?? 'RUNNER_ERROR',
       message: clip(error?.message ?? String(error), 1200),
-      ...(currentStep === undefined ? {} : { step: payload.steps.length + 1, op: currentStep.op, ...(currentStep.name === undefined ? {} : { name: currentStep.name }) }),
+      ...(currentStep === undefined ? {} : { step: payload.steps.length + 1, op: currentStep.op, window: currentStep.window ?? 'main', ...(currentStep.name === undefined ? {} : { name: currentStep.name }) }),
       ...(Array.isArray(extra.candidates) && extra.candidates.length > 0 ? { candidates: extra.candidates.slice(0, 10) } : {}),
       ...(payload.window === undefined && state.elements.length > 0 ? { candidates: outline(state.elements, 8) } : {}),
     };
@@ -1194,6 +1475,7 @@ export async function engineMain(cua, plan, inspect) {
       payload.error.candidates = outline(state.elements, 8);
     }
     payload.observation = state.lastObservation;
+    payload.windows = [...state.targets.values()].map(target => ({ name: target.name, id: target.window.id, title: target.window.title }));
     payload.stats = makeStats();
     payload.timing = makeTiming(started);
   }

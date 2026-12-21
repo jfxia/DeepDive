@@ -74,6 +74,41 @@ In a separate raw-`cua` pair, tight full polling took 988 ms and event watching 
 
 These samples are too few and too load-dependent to claim a general speedup for event mode. They do establish the correctness of notification watching, the full-snapshot confirmation, fallback behavior, and the new per-phase accounting.
 
+## DeepDive 1.2.0 P1 measurements
+
+These are single live samples from the linked P1 build on the same Windows DSH 0.3.0-rc.4 profile, with two Edge fixture windows owned by the test and the user's other Edge window still open. They validate behavior and expose cost; they are not a controlled benchmark. The P0 results above remain historical measurements of that build.
+
+### Named multi-window switching
+
+Two independent copies of the fixture were opened in Edge window IDs `1116908` (primary) and `21170996` (named target `second`). A 7-step plan invoked Increment once in the primary, twice in `second`, confirmed `Count: 1` in the primary and `Count: 2` in `second`, and observed both windows.
+
+- Wall **4810 ms**, engine **4742 ms**; 7 steps, 3 Invoke actions, 7 full accessibility reads.
+- `payload.windows` listed `main` and `second`; every non-primary step was labeled `[window:second]`; counts stayed independent (primary = 1, second = 2) and `stats.windowsUsed = 2`.
+- Phase totals: app select **2302 ms** (including lazy selection of the second window), full AX **1614 ms (7×)**, actions **779 ms** (`invoke 3×/779ms`), wait gaps 1 ms.
+
+This confirms implicit switching and independent per-target cache/diff state. App selection cost for a second window was substantial in this sample; a plan should not open extra targets it does not use.
+
+### Windows OCR click fallback
+
+The `vision-fixture.html` page contains a `Vision Target` control marked `aria-hidden="true"`; a live CUA tree check confirmed that text was absent while the accessible `Visual clicks: 0` status was present. A plan with `vision:"auto"`, `locateTimeoutMs:400` clicked target `"Vision Target"`, expected `Visual clicks: 1`, and observed the status.
+
+- Result: **6023 ms wall**, **5929 ms engine**, 3 steps.
+- Step 1 reported `vision-click → OCR "Vision Target" @ (201,355)` in **4145 ms**; its breakdown was `read 473ms/3 · act 470ms · vision 3089ms`. The click changed the page to `Visual clicks: 1` and the following expect/observe confirmed it.
+- Aggregate: app select **1138 ms**, full AX **1084 ms (5×)**, actions **470 ms** (`click 1×/470ms`), **OCR 3089 ms**, 1 OCR fallback.
+
+The OCR phase includes screenshot capture and a fresh local PowerShell + Windows.Media.Ocr process; it was much slower than an accessible hit. OCR recognized the large English fixture label exactly, but the helper also handled a fuzzy typo in unit tests. This path is useful when the accessibility tree is genuinely incomplete, not as a speed optimization or a substitute for `fill` verification.
+
+### Bounded `deepdive_pilot`
+
+Goal: increment the primary fixture counter from 0 to 2 and report the visible count, changing nothing else (budgets: `maxSteps:6`, `maxModelCalls:4`, `observeLimit:60`, `locateTimeoutMs:400`).
+
+- Result: **5693 ms wall**, **5658 ms pilot engine**, **3 executed steps**, **2 internal model calls**.
+- The executed actions were two UIA Invokes and an `expect`; step timings were 465 ms, 314 ms, and 168 ms. The remaining engine time went to pilot observations and the two internal model calls.
+- Model usage reported by the configured route: input **2806**, cache read **512**, output **342**, total **3660** tokens across the two calls.
+- Final evidence: `Count: 2` and `Status: Incremented to 2`; the policy's first decision emitted `[click, click, expect]`, and its second returned done with the visible count.
+
+This live run confirms the Host-to-program loopback decision bridge, internal `ctx.llm.stream()` calls, shared step validation, budget accounting, and result formatting. Cost is real: every pilot decision uses the configured model route and consumes tokens. No model latency is isolated in this single total; the deterministic policy/engine loop is covered separately by the 34 tests.
+
 ## Additional live checks
 
 A second 16-step workflow exercised the focused-input fast path, Tab/Enter navigation, a delayed UI transition, screenshot forwarding, and filtered evidence:
@@ -86,13 +121,13 @@ A second 16-step workflow exercised the focused-input fast path, Tab/Enter navig
 - A deliberately failing plan (increment, then target the absent `automationId="definitely-not-present"`) returned an error result naming step 2, code `LOCATOR_NOT_FOUND`, the one completed step, visible control candidates, timing, and a no-automatic-replay notice. No failed action was dispatched.
 - After the UX review fixes were reloaded, an 8-step live regression run again used UIA Invoke even with explicit neutral defaults (`button:"left"`, `count:1`, `holdMs:0`, `useSystemInput:false`), verified both `setValue` fills, and labeled the final evidence `Observation from step 8`. That run took 5663 ms wall in a different desktop state (the user's original Edge window was visible alongside the test window), so it is excluded from the timing table above.
 
-The full test suite contains 26 mock-based tests, all passing, covering the happy path, setValue fallback, strict verification failures and explicit unverified fills, focused typing, focused-press cache invalidation, neutral-default Invoke selection, `fill.advance`, `press.keys` macros, polling/event/auto wait selection, event-wait timeout and provider fallback, per-step timing attribution, paste, delayed/stable waits, ambiguity and `nth`, window selection, locked-session refusal, strict input validation, stale-observation clearing, engine serialization, nested call identity, image forwarding, formatting, and failure diagnostics.
+The full test suite contains 34 mock-based tests, all passing, covering the happy path, setValue fallback, strict verification failures and explicit unverified fills, focused typing, focused-press cache invalidation, neutral-default Invoke selection, `fill.advance`, `press.keys` macros, polling/event/auto wait selection, event-wait timeout and provider fallback, per-step timing attribution, named multi-window switching and validation, OCR click-coordinate fallback against a local bridge, pilot argument/decision validation, pilot policy retries/final-call refusal/usage accounting, the in-program pilot observe-decide-act loop and blocked-result path, paste, delayed/stable waits, ambiguity and `nth`, window selection, locked-session refusal, strict input validation, stale-observation clearing, engine serialization, nested call identity, image forwarding, formatting, and failure diagnostics.
 
 ## Session-log integrity
 
 The compressed session log was checked after the live runs with [scripts/inspect-session-log.mjs](../scripts/inspect-session-log.mjs). The check mirrors the Session relation rule for `tool/ptc-dispatch*`: a dispatch's `parentCallId` must be its `rootCallId` or another PTC dispatch under that root.
 
-At the P0 integrity checkpoint, following 13 live `deepdive_run` calls (including the deliberate failure and the v1.1 P0 runs), the log contained 3,726 events, 13 DeepDive root calls, 384 DeepDive-owned PTC dispatch records, and **0 orphaned dispatches**. DeepDive reuses the outer call id for its nested `cua_run_code` call so its grandchildren attach directly to the logged root call. This is why the nested PTC records project as children of the DeepDive card rather than as unrelated calls.
+At the P1 integrity checkpoint, following 17 DeepDive root calls (15 `deepdive_run`, including the deliberate failure and the P0/P1 live runs, plus 2 `deepdive_pilot`, one of which failed before dispatch), the log contained 4,738 events, 478 DeepDive-owned PTC dispatch records, and **0 orphaned dispatches**. DeepDive reuses the outer call id for its nested `cua_run_code` call so its grandchildren attach directly to the logged root call. This is why the nested PTC records project as children of the DeepDive card rather than as unrelated calls, including the pilot's internal actions within its single outer call.
 
 ## Limits of these measurements
 

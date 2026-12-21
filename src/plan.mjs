@@ -7,6 +7,7 @@ export const DEFAULTS = Object.freeze({
   maxElements: 800,
   maxDepth: 24,
   waitMode: 'auto',
+  vision: 'auto',
 });
 
 export const MAX_STEPS = 40;
@@ -160,6 +161,31 @@ function normalizeWindowSelector(value) {
   return selector;
 }
 
+function normalizeWindows(value) {
+  if (value === undefined) return {};
+  assertRecord(value, 'windows');
+  const entries = Object.entries(value);
+  if (entries.length > 8) throw new DeepDiveInputError('windows accepts at most 8 named targets');
+  const result = {};
+  for (const [name, raw] of entries) {
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(name)) {
+      throw new DeepDiveInputError(`windows target name ${JSON.stringify(name)} must start with a letter and use only letters, digits, "_" or "-" (max 32 characters)`);
+    }
+    if (name === 'main') throw new DeepDiveInputError('windows target name "main" is reserved for the primary app/window');
+    const where = `windows.${name}`;
+    const cfg = assertRecord(raw, where);
+    assertKeys(cfg, new Set(['app', 'window']), where);
+    if (cfg.app === undefined && cfg.window === undefined) {
+      throw new DeepDiveInputError(`${where} needs app, window, or both`);
+    }
+    const normalized = {};
+    if (cfg.app !== undefined) normalized.app = assertString(cfg.app, `${where}.app`, { max: 1024 });
+    if (cfg.window !== undefined) normalized.window = normalizeWindowSelector(cfg.window);
+    result[name] = normalized;
+  }
+  return result;
+}
+
 function normalizeStep(raw, index) {
   const where = `steps[${index}]`;
   const step = assertRecord(raw, where);
@@ -167,7 +193,7 @@ function normalizeStep(raw, index) {
   let allowed;
   switch (op) {
     case 'observe':
-      allowed = new Set(['op', 'name', 'show', 'include', 'maxElements', 'maxDepth', 'details']);
+      allowed = new Set(['op', 'name', 'show', 'include', 'maxElements', 'maxDepth', 'details', 'limit']);
       break;
     case 'click':
       allowed = new Set(['op', 'name', 'target', 'mode', 'button', 'count', 'modifiers', 'useSystemInput', 'holdMs', 'action', 'argument']);
@@ -189,9 +215,16 @@ function normalizeStep(raw, index) {
       allowed = new Set(['op', 'name', 'show']);
       break;
   }
+  allowed.add('window');
   assertKeys(step, allowed, where);
   const normalized = { op };
   if (step.name !== undefined) normalized.name = assertString(step.name, `${where}.name`, { max: 120 });
+  if (step.window !== undefined) {
+    normalized.window = assertString(step.window, `${where}.window`, { max: 32 });
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(normalized.window)) {
+      throw new DeepDiveInputError(`${where}.window must be "main" or a named target from windows`);
+    }
+  }
 
   switch (op) {
     case 'observe': {
@@ -203,6 +236,7 @@ function normalizeStep(raw, index) {
       if (step.maxElements !== undefined) normalized.maxElements = assertInteger(step.maxElements, `${where}.maxElements`, { min: 1, max: 10000 });
       if (step.maxDepth !== undefined) normalized.maxDepth = assertInteger(step.maxDepth, `${where}.maxDepth`, { min: 1, max: 100 });
       if (step.details !== undefined) normalized.details = assertBoolean(step.details, `${where}.details`);
+      if (step.limit !== undefined) normalized.limit = assertInteger(step.limit, `${where}.limit`, { min: 1, max: 150 });
       break;
     }
     case 'click': {
@@ -293,7 +327,7 @@ function normalizeStep(raw, index) {
 /** Validate model arguments and materialize defaults without mutating the caller's object. */
 export function normalizePlan(args) {
   assertRecord(args, 'deepdive_run arguments');
-  const allowed = new Set(['description', 'app', 'window', 'steps', 'timeoutMs', 'locateTimeoutMs', 'pollMs', 'maxElements', 'maxDepth', 'waitMode']);
+  const allowed = new Set(['description', 'app', 'window', 'windows', 'steps', 'timeoutMs', 'locateTimeoutMs', 'pollMs', 'maxElements', 'maxDepth', 'waitMode', 'vision']);
   assertKeys(args, allowed, 'deepdive_run arguments');
   const plan = {
     description: assertString(args.description, 'description', { max: 240 }),
@@ -305,6 +339,8 @@ export function normalizePlan(args) {
     maxElements: args.maxElements === undefined ? DEFAULTS.maxElements : assertInteger(args.maxElements, 'maxElements', { min: 1, max: 10000 }),
     maxDepth: args.maxDepth === undefined ? DEFAULTS.maxDepth : assertInteger(args.maxDepth, 'maxDepth', { min: 1, max: 100 }),
     waitMode: args.waitMode === undefined ? DEFAULTS.waitMode : assertEnum(args.waitMode, ['auto', 'poll', 'events'], 'waitMode'),
+    vision: args.vision === undefined ? DEFAULTS.vision : assertEnum(args.vision, ['auto', 'off'], 'vision'),
+    windows: normalizeWindows(args.windows),
   };
   if (args.window !== undefined) plan.window = normalizeWindowSelector(args.window);
   if (!Array.isArray(args.steps)) throw new DeepDiveInputError('steps must be an array');
@@ -312,6 +348,12 @@ export function normalizePlan(args) {
     throw new DeepDiveInputError(`steps must contain 1–${MAX_STEPS} operations (received ${args.steps.length})`);
   }
   plan.steps = args.steps.map(normalizeStep);
+  for (const [index, step] of plan.steps.entries()) {
+    if (step.window !== undefined && step.window !== 'main' && plan.windows[step.window] === undefined) {
+      const available = ['main', ...Object.keys(plan.windows)].join(', ');
+      throw new DeepDiveInputError(`steps[${index}].window names unknown target ${JSON.stringify(step.window)}; available: ${available}`);
+    }
+  }
   const totalText = plan.steps.reduce((sum, step) => sum + (step.op === 'fill' ? step.text.length : 0), 0);
   if (totalText > 60000) throw new DeepDiveInputError(`total fill text is ${totalText} characters; limit 60000`);
   return plan;

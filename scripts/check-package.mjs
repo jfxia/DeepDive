@@ -11,7 +11,7 @@ const bytes = relative => fs.statSync(path.join(root, relative)).size;
 
 const manifest = JSON.parse(read('package.json'));
 assert.equal(manifest.name, 'dsh-deepdive');
-assert.equal(manifest.version, '1.1.0');
+assert.equal(manifest.version, '1.2.0');
 assert.equal(manifest.type, 'module');
 assert.equal(manifest.engines?.dsh, '^0.3.0-rc.4');
 assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
@@ -26,9 +26,11 @@ assert.equal(manifest.exports['./locale/*.json'], './locale/*.json');
 for (const relative of [
   'index.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE',
   'docs/DETAIL.md', 'docs/DETAIL.zh.md', 'docs/preview.svg', 'docs/BENCHMARK.md',
-  'assets/market-icon.png', 'marketplace/jfxia__DeepDive.yml', 'marketplace/SUBMISSION.md', 'marketplace/PR_BODY.md',
+  'assets/market-icon.png', 'assets/ocr-windows.ps1', 'marketplace/jfxia__DeepDive.yml', 'marketplace/SUBMISSION.md', 'marketplace/PR_BODY.md',
   'locale/en.json', 'locale/zh.json', 'src/engine.mjs', 'src/plan.mjs',
   'src/program.mjs', 'src/format.mjs', 'src/schema.mjs', 'src/plugin.mjs',
+  'src/bridge.mjs', 'src/pilot-engine.mjs', 'src/pilot-host.mjs', 'src/pilot-schema.mjs',
+  'test/fixtures/vision-fixture.html',
 ]) assert.equal(exists(relative), true, `missing packaged resource: ${relative}`);
 
 const patch = read('cordis.patch.yml');
@@ -46,7 +48,7 @@ assert.match(entry, /^url: https:\/\/github\.com\/jfxia\/DeepDive$/m);
 assert.match(entry, /^name: jfxia\/DeepDive$/m);
 assert.match(entry, /^category: workflow$/m);
 assert.match(entry, /^icon: https:\/\/raw\.githubusercontent\.com\/jfxia\/DeepDive\/main\/assets\/market-icon\.png$/m);
-assert.match(entry, /^tarball: https:\/\/github\.com\/jfxia\/DeepDive\/releases\/download\/v1\.1\.0\/dsh-deepdive-1\.1\.0\.tgz$/m);
+assert.match(entry, /^tarball: https:\/\/github\.com\/jfxia\/DeepDive\/releases\/download\/v1\.2\.0\/dsh-deepdive-1\.2\.0\.tgz$/m);
 assert.equal(/^\s*#/m.test(entry), false);
 
 for (const locale of ['en', 'zh']) {
@@ -55,6 +57,10 @@ for (const locale of ['en', 'zh']) {
   assert.ok(messages.meta.description.length > 180);
   assert.ok(messages.meta.description.length < 2200);
   assert.match(messages.meta.detail, /^docs\/DETAIL(\.zh)?\.md$/);
+  assert.match(messages.meta.description, /deepdive_pilot/);
+  assert.match(messages.meta.description, /OCR/);
+  if (locale === 'en') assert.match(messages.meta.description, /multi-window/);
+  if (locale === 'zh') assert.match(messages.meta.description, /命名窗口/);
   const detail = read(messages.meta.detail);
   const imageLines = detail.trim().split(/\r?\n/).filter(line => line.trim() !== '');
   assert.equal(imageLines.length, 1, `${locale} detail must contain exactly one image line`);
@@ -76,15 +82,27 @@ for (const [relative, width, height] of [['icon.svg', 36, 36], ['docs/preview.sv
 assert.ok(bytes('icon.svg') < 4096);
 assert.ok(bytes('docs/preview.svg') + bytes('docs/preview.svg') < 1024 * 1024);
 
-for (const relative of ['index.js', 'src/engine.mjs', 'src/plan.mjs', 'src/program.mjs', 'src/format.mjs', 'src/schema.mjs', 'src/plugin.mjs']) {
+const allowLoopbackFetch = new Set(['src/engine.mjs', 'src/pilot-engine.mjs']);
+for (const relative of [
+  'index.js', 'src/engine.mjs', 'src/plan.mjs', 'src/program.mjs', 'src/format.mjs', 'src/schema.mjs', 'src/plugin.mjs',
+  'src/bridge.mjs', 'src/pilot-engine.mjs', 'src/pilot-host.mjs', 'src/pilot-schema.mjs',
+]) {
   const source = read(relative);
   for (const match of source.matchAll(/(?:from|import)\s*\(?['"]([^'"]+)['"]/g)) {
     const specifier = match[1];
     if (specifier.startsWith('node:')) continue;
     assert.ok(specifier.startsWith('.'), `${relative} has an unexpected runtime dependency: ${specifier}`);
   }
-  assert.doesNotMatch(source, /\b(fetch|XMLHttpRequest|WebSocket|child_process|execSync|spawnSync)\b/, `${relative} must not add network or process side channels`);
+  if (relative === 'src/bridge.mjs') continue;
+  if (allowLoopbackFetch.has(relative)) {
+    assert.doesNotMatch(source, /\b(XMLHttpRequest|WebSocket|child_process|execSync|spawnSync)\b/, `${relative} must not add non-loopback or process side channels`);
+    assert.match(source, /plan\.(?:visionBridge|bridge)\.url/, `${relative} may only fetch its injected loopback bridge`);
+  } else {
+    assert.doesNotMatch(source, /\b(fetch|XMLHttpRequest|WebSocket|child_process|execSync|spawnSync)\b/, `${relative} must not add network or process side channels`);
+  }
 }
+assert.ok(read('src/bridge.mjs').includes("server.listen(0, '127.0.0.1'"));
+assert.ok(read('src/bridge.mjs').includes("request.headers['x-deepdive-bridge']"));
 
 assert.ok(read('README.md').includes('docs/BENCHMARK.md'));
 assert.ok(read('README.md').includes('https://github.com/jfxia/DeepDive'));
@@ -96,9 +114,11 @@ assert.match(read('locale/zh.json'), /密码/);
 assert.match(read('src/schema.mjs'), /FILL_UNVERIFIED/);
 assert.match(read('src/schema.mjs'), /keyboard macro/);
 assert.match(read('src/schema.mjs'), /showDiff/);
-assert.match(read('docs/BENCHMARK.md'), /26 mock-based tests/);
-assert.match(read('docs/BENCHMARK.md'), /DeepDive 1\.1\.0 P0 measurements/);
-assert.ok(read('README.md').includes('releases/download/v1.1.0/dsh-deepdive-1.1.0.tgz'));
+assert.match(read('src/schema.mjs'), /Windows OCR/);
+assert.match(read('src/pilot-schema.mjs'), /deepdive_pilot/);
+assert.match(read('docs/BENCHMARK.md'), /34 mock-based tests/);
+assert.match(read('docs/BENCHMARK.md'), /DeepDive 1\.2\.0 P1 measurements/);
+assert.ok(read('README.md').includes('releases/download/v1.2.0/dsh-deepdive-1.2.0.tgz'));
 
 console.log(`DeepDive package OK: ${manifest.name}@${manifest.version}`);
-console.log(`Locales: en, zh; icon ${bytes('icon.svg')} B; preview ${bytes('docs/preview.svg')} B; runtime modules 6.`);
+console.log(`Locales: en, zh; icon ${bytes('icon.svg')} B; preview ${bytes('docs/preview.svg')} B; runtime modules 10.`);

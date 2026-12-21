@@ -1,7 +1,7 @@
 {
   "name": "dsh-deepdive",
-  "version": "1.1.0",
-  "description": "DeepDive: run a multi-step computer-use workflow inside one DeepSeek Harness tool call with accessibility-first actions, keyboard macros, adaptive waits, fine-grained timing, and concise evidence.",
+  "version": "1.2.0",
+  "description": "DeepDive: run declarative or bounded closed-loop computer-use workflows inside one DeepSeek Harness tool call, with accessibility-first actions, OCR click fallback, named multi-window targets, keyboard macros, adaptive waits, fine-grained timing, and concise evidence.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -16,7 +16,7 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "assets/market-icon.png",
+    "assets",
     "README.md",
     "LICENSE",
     "marketplace",

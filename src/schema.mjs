@@ -8,7 +8,7 @@ export const toolDescription = [
   'It uses fresh accessibility state, invokes UIA controls when available, tries setValue before typing, retries locators through UI transitions, and returns concise evidence. ',
   'Use cua_run_code for branching or loops, drag, coordinate-driven work, or actions this runner does not cover. ',
   'Steps run sequentially on one application window. Supported ops: ',
-  'observe {show?, include? (regex), maxElements?, maxDepth?, details?}; ',
+  'observe {show?, include? (regex), maxElements?, maxDepth?, details?, limit? (1–150 returned lines)}; ',
   'click {target, mode?: auto|invoke|pointer, action? (UIA action name), argument?, button?, count?, modifiers?, holdMs?, useSystemInput?}; ',
   'fill {target, text, method?: auto|set|type|paste, verify?, advance?: none|tab|enter|shift+tab} (advance sends that key after a successful fill); ',
   'press {key?, modifiers?, repeat?, keys?: [{key, modifiers?, repeat?}], target?} — keys runs a bounded keyboard macro (up to 20 chords/30 presses) after optionally focusing target; ',
@@ -19,6 +19,8 @@ export const toolDescription = [
   'A target is a string (case-insensitive contains over accessible name, value, and help text) or an object {text?, name?, role?, automationId?, value?, helpText?, action?, match?: contains|exact|regex, caseSensitive?, nth?}. ',
   'nth is 0-based among ranked matches. Prefer role with name, or automationId, when a label may be ambiguous. ',
   'window may be a windowId or literal title substring when the app has several windows; omit it for the sole visible titled window. ',
+  'For multi-window or multi-app workflows, add named targets in windows: {name: {app?, window?}} and set window:"<name>" on those steps; steps without window use the primary app/window. ',
+  'When a click locator is absent from the accessibility tree, vision:"auto" (default) captures the window and falls back to Windows OCR for text coordinates; vision:"off" disables it. OCR fallback applies to click targets only. ',
   'waitMode auto and poll use full accessibility reads (showDiff was not faster than full reads on the tested Windows provider); events opts into UIA change notifications for long waits. ',
   'Every provided until field must hold. Add a final observe {show: true, include?} when you need the resulting text or controls returned. ',
   'Never put passwords, verification codes, or other secrets in fill: supplied text is echoed (clipped) in the step summary and remains in session logs. ',
@@ -90,9 +92,11 @@ const stepProperties = {
   lines: { type: 'integer', minimum: 1, maximum: 50, description: 'scroll: number of lines; default 3.' },
   include: { type: 'string', description: 'observe: regex filtering lines returned when show is true.' },
   show: { type: 'boolean', description: 'observe: return a bounded snapshot; screenshot: attach image. Defaults: observe false, screenshot true.' },
+  window: { type: 'string', description: 'Named target from top-level windows to run this step on; omit or "main" for the primary app/window.' },
   maxElements: { type: 'integer', minimum: 1, maximum: 10000, description: 'observe: node limit.' },
   maxDepth: { type: 'integer', minimum: 1, maximum: 100, description: 'observe: depth limit.' },
   details: { type: 'boolean', description: 'observe: include bounds and action details.' },
+  limit: { type: 'integer', minimum: 1, maximum: 150, description: 'observe: maximum returned lines when show is true; default 25 (or 30 when the whole small tree fits).' },
 };
 
 export const parameters = {
@@ -115,6 +119,32 @@ export const parameters = {
         },
       ],
     },
+    windows: {
+      type: 'object',
+      maxProperties: 8,
+      description: 'Additional named window targets for multi-window/multi-app workflows. Each target may override app and/or window; steps select it with window:"<name>". The name "main" is reserved for the primary app/window.',
+      additionalProperties: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          app: { type: 'string', minLength: 1, maxLength: 1024, description: 'Application selector; omit to reuse the primary app.' },
+          window: {
+            anyOf: [
+              { type: 'string', minLength: 1, maxLength: 300 },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', minLength: 1, maxLength: 300 },
+                  title: { type: 'string', minLength: 1, maxLength: 300 },
+                },
+              },
+            ],
+            description: 'Window selector within that app.',
+          },
+        },
+      },
+    },
     steps: {
       type: 'array',
       minItems: 1,
@@ -133,6 +163,7 @@ export const parameters = {
     maxElements: { type: 'integer', minimum: 1, maximum: 10000, description: 'Default accessibility node limit per read; default 800 (widened to 2000 if a locator is still missing).' },
     maxDepth: { type: 'integer', minimum: 1, maximum: 100, description: 'Default accessibility depth limit per read; default 24 (widened to 25 if a locator is still missing).' },
     waitMode: { type: 'string', enum: ['auto', 'poll', 'events'], description: 'How wait/expect watches for UI changes. auto (default) and poll use full reads; events opts into showDiff change notifications, falling back to polling when diffs are unavailable or too large.' },
+    vision: { type: 'string', enum: ['auto', 'off'], description: 'Windows OCR fallback for click locators that are missing from the accessibility tree. Default auto; off disables screenshot/OCR fallback.' },
   },
   required: ['description', 'app', 'steps'],
 };
