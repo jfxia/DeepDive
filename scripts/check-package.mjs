@@ -11,6 +11,7 @@ const bytes = relative => fs.statSync(path.join(root, relative)).size;
 
 const manifest = JSON.parse(read('package.json'));
 assert.equal(manifest.name, 'dsh-deepdive');
+assert.equal(manifest.version, '1.1.0');
 assert.equal(manifest.type, 'module');
 assert.equal(manifest.engines?.dsh, '^0.3.0-rc.4');
 assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
@@ -45,7 +46,7 @@ assert.match(entry, /^url: https:\/\/github\.com\/jfxia\/DeepDive$/m);
 assert.match(entry, /^name: jfxia\/DeepDive$/m);
 assert.match(entry, /^category: workflow$/m);
 assert.match(entry, /^icon: https:\/\/raw\.githubusercontent\.com\/jfxia\/DeepDive\/main\/assets\/market-icon\.png$/m);
-assert.match(entry, /^tarball: https:\/\/github\.com\/jfxia\/DeepDive\/releases\/download\/v1\.0\.0\/dsh-deepdive-1\.0\.0\.tgz$/m);
+assert.match(entry, /^tarball: https:\/\/github\.com\/jfxia\/DeepDive\/releases\/download\/v1\.1\.0\/dsh-deepdive-1\.1\.0\.tgz$/m);
 assert.equal(/^\s*#/m.test(entry), false);
 
 for (const locale of ['en', 'zh']) {
@@ -93,7 +94,11 @@ assert.match(read('src/schema.mjs'), /Never put passwords/);
 assert.match(read('locale/en.json'), /passwords or secrets/i);
 assert.match(read('locale/zh.json'), /密码/);
 assert.match(read('src/schema.mjs'), /FILL_UNVERIFIED/);
-assert.match(read('docs/BENCHMARK.md'), /21 mock-based tests/);
+assert.match(read('src/schema.mjs'), /keyboard macro/);
+assert.match(read('src/schema.mjs'), /showDiff/);
+assert.match(read('docs/BENCHMARK.md'), /26 mock-based tests/);
+assert.match(read('docs/BENCHMARK.md'), /DeepDive 1\.1\.0 P0 measurements/);
+assert.ok(read('README.md').includes('releases/download/v1.1.0/dsh-deepdive-1.1.0.tgz'));
 
 console.log(`DeepDive package OK: ${manifest.name}@${manifest.version}`);
 console.log(`Locales: en, zh; icon ${bytes('icon.svg')} B; preview ${bytes('docs/preview.svg')} B; runtime modules 6.`);

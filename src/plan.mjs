@@ -6,6 +6,7 @@ export const DEFAULTS = Object.freeze({
   pollMs: 60,
   maxElements: 800,
   maxDepth: 24,
+  waitMode: 'auto',
 });
 
 export const MAX_STEPS = 40;
@@ -172,14 +173,14 @@ function normalizeStep(raw, index) {
       allowed = new Set(['op', 'name', 'target', 'mode', 'button', 'count', 'modifiers', 'useSystemInput', 'holdMs', 'action', 'argument']);
       break;
     case 'fill':
-      allowed = new Set(['op', 'name', 'target', 'text', 'method', 'verify']);
+      allowed = new Set(['op', 'name', 'target', 'text', 'method', 'verify', 'advance']);
       break;
     case 'press':
-      allowed = new Set(['op', 'name', 'key', 'modifiers', 'target']);
+      allowed = new Set(['op', 'name', 'key', 'modifiers', 'repeat', 'keys', 'target']);
       break;
     case 'wait':
     case 'expect':
-      allowed = new Set(['op', 'name', 'until', 'timeoutMs', 'intervalMs']);
+      allowed = new Set(['op', 'name', 'until', 'timeoutMs', 'intervalMs', 'waitMode']);
       break;
     case 'scroll':
       allowed = new Set(['op', 'name', 'direction', 'lines']);
@@ -231,13 +232,40 @@ function normalizeStep(raw, index) {
       normalized.text = assertString(step.text, `${where}.text`, { min: 0, max: 20000 });
       normalized.method = step.method === undefined ? 'auto' : assertEnum(step.method, ['auto', 'set', 'type', 'paste'], `${where}.method`);
       if (step.verify !== undefined) normalized.verify = assertBoolean(step.verify, `${where}.verify`);
+      if (step.advance !== undefined) normalized.advance = assertEnum(step.advance, ['none', 'tab', 'enter', 'shift+tab'], `${where}.advance`);
       break;
     }
     case 'press': {
-      normalized.key = assertString(step.key, `${where}.key`, { max: 40 });
-      if (normalized.key.trim() === '') throw new DeepDiveInputError(`${where}.key must not be blank`);
-      if (step.modifiers !== undefined) normalized.modifiers = normalizeModifiers(step.modifiers, `${where}.modifiers`, { allowWin: false });
       if (step.target !== undefined) normalized.target = normalizeLocator(step.target, `${where}.target`);
+      if ((step.key === undefined) === (step.keys === undefined)) {
+        throw new DeepDiveInputError(`${where} needs exactly one of key or keys`);
+      }
+      if (step.key !== undefined) {
+        normalized.key = assertString(step.key, `${where}.key`, { max: 40 });
+        if (normalized.key.trim() === '') throw new DeepDiveInputError(`${where}.key must not be blank`);
+        if (step.modifiers !== undefined) normalized.modifiers = normalizeModifiers(step.modifiers, `${where}.modifiers`, { allowWin: false });
+        normalized.repeat = step.repeat === undefined ? 1 : assertInteger(step.repeat, `${where}.repeat`, { min: 1, max: 20 });
+      } else {
+        if (step.modifiers !== undefined || step.repeat !== undefined) {
+          throw new DeepDiveInputError(`${where}.modifiers and repeat belong inside each keys[] item when keys is used`);
+        }
+        if (!Array.isArray(step.keys) || step.keys.length < 1 || step.keys.length > 20) {
+          throw new DeepDiveInputError(`${where}.keys must contain 1–20 key chords`);
+        }
+        let totalPresses = 0;
+        normalized.keys = step.keys.map((rawChord, chordIndex) => {
+          const chordWhere = `${where}.keys[${chordIndex}]`;
+          const chord = assertRecord(rawChord, chordWhere);
+          assertKeys(chord, new Set(['key', 'modifiers', 'repeat']), chordWhere);
+          const item = { key: assertString(chord.key, `${chordWhere}.key`, { max: 40 }) };
+          if (item.key.trim() === '') throw new DeepDiveInputError(`${chordWhere}.key must not be blank`);
+          if (chord.modifiers !== undefined) item.modifiers = normalizeModifiers(chord.modifiers, `${chordWhere}.modifiers`, { allowWin: false });
+          item.repeat = chord.repeat === undefined ? 1 : assertInteger(chord.repeat, `${chordWhere}.repeat`, { min: 1, max: 20 });
+          totalPresses += item.repeat;
+          return item;
+        });
+        if (totalPresses > 30) throw new DeepDiveInputError(`${where}.keys expands to ${totalPresses} key presses; limit 30`);
+      }
       break;
     }
     case 'wait':
@@ -246,6 +274,7 @@ function normalizeStep(raw, index) {
       normalized.until = normalizeUntil(step.until, `${where}.until`);
       if (step.timeoutMs !== undefined) normalized.timeoutMs = assertInteger(step.timeoutMs, `${where}.timeoutMs`, { min: 0, max: 60000 });
       if (step.intervalMs !== undefined) normalized.intervalMs = assertInteger(step.intervalMs, `${where}.intervalMs`, { min: 20, max: 1000 });
+      if (step.waitMode !== undefined) normalized.waitMode = assertEnum(step.waitMode, ['auto', 'poll', 'events'], `${where}.waitMode`);
       break;
     }
     case 'scroll': {
@@ -264,7 +293,7 @@ function normalizeStep(raw, index) {
 /** Validate model arguments and materialize defaults without mutating the caller's object. */
 export function normalizePlan(args) {
   assertRecord(args, 'deepdive_run arguments');
-  const allowed = new Set(['description', 'app', 'window', 'steps', 'timeoutMs', 'locateTimeoutMs', 'pollMs', 'maxElements', 'maxDepth']);
+  const allowed = new Set(['description', 'app', 'window', 'steps', 'timeoutMs', 'locateTimeoutMs', 'pollMs', 'maxElements', 'maxDepth', 'waitMode']);
   assertKeys(args, allowed, 'deepdive_run arguments');
   const plan = {
     description: assertString(args.description, 'description', { max: 240 }),
@@ -275,6 +304,7 @@ export function normalizePlan(args) {
     pollMs: args.pollMs === undefined ? DEFAULTS.pollMs : assertInteger(args.pollMs, 'pollMs', { min: 20, max: 1000 }),
     maxElements: args.maxElements === undefined ? DEFAULTS.maxElements : assertInteger(args.maxElements, 'maxElements', { min: 1, max: 10000 }),
     maxDepth: args.maxDepth === undefined ? DEFAULTS.maxDepth : assertInteger(args.maxDepth, 'maxDepth', { min: 1, max: 100 }),
+    waitMode: args.waitMode === undefined ? DEFAULTS.waitMode : assertEnum(args.waitMode, ['auto', 'poll', 'events'], 'waitMode'),
   };
   if (args.window !== undefined) plan.window = normalizeWindowSelector(args.window);
   if (!Array.isArray(args.steps)) throw new DeepDiveInputError('steps must be an array');

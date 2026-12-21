@@ -2,7 +2,7 @@
 
 DeepDive is a DeepSeek Harness host plugin that speeds up computer-use work by executing a complete, predictable desktop workflow inside **one** tool call. It adds the `deepdive_run` tool: the model supplies one app window and a short list of steps, and DeepDive keeps observation, targeting, input, waiting, retrying, and evidence collection on the Host side.
 
-> Public source: <https://github.com/jfxia/DeepDive> · Package `dsh-deepdive` v1.0.0 · Live end-to-end verification against a local Chromium fixture. Requires DSH `^0.3.0-rc.4`, an enabled Computer Use provider, and a session whose tool root exposes `cua_run_code` directly.
+> Public source: <https://github.com/jfxia/DeepDive> · Package `dsh-deepdive` v1.1.0 · Live end-to-end verification against a local Chromium fixture. Requires DSH `^0.3.0-rc.4`, an enabled Computer Use provider, and a session whose tool root exposes `cua_run_code` directly.
 
 ## Where the speedup comes from
 
@@ -10,6 +10,9 @@ DeepDive is a DeepSeek Harness host plugin that speeds up computer-use work by e
 - **UIA first.** `click` uses UI Automation `Invoke` when the control exposes it. `fill` tries `setValue` before clicking and typing, avoiding the Windows system-input quiet gap on ordinary text fields. Pointer and keyboard input remain available as explicit routes and fallbacks.
 - **No wasted reads.** A fresh snapshot is reused by the next locator or wait that follows, and only mutating actions invalidate it. Locators poll for UI transitions instead of requiring fixed sleeps.
 - **Adaptive waits.** Wait and locator polling start at 60 ms and back off to 160 ms (configurable), so fast transitions finish quickly and slow ones keep waiting until their deadline.
+- **Event-driven wait option.** `waitMode: "events"` uses UI Automation `showDiff` change notifications for long waits, confirms changes with one complete snapshot, and falls back to bounded polling when a provider ignores or truncates diffs. `auto` keeps full polling by default because native `showDiff` probes were not faster than full reads in the tested Windows provider; event mode is an explicit opt-in, not a claimed silver bullet.
+- **Bounded keyboard macros.** `fill.advance` can send Tab/Shift+Tab/Enter after a verified fill, and `press.keys` runs up to 20 ordered key chords (30 presses with repeats) after one optional focus step. These save steps and make the already-focused input route usable without extra model turns.
+- **Fine-grained timing.** Every result reports per-step read/diff/action/wait/screenshot durations and counts, plus aggregate full-accessibility time, diff-probe time, window-selection time, and a breakdown by native action kind (invoke, setValue, pressKey, click, typeText, paste, scroll, screenshot, performAction).
 - **Smaller model context.** Results are a compact step ledger plus optional bounded observation lines or screenshots, not raw program output.
 - **Useful failures.** A failed step reports its index, operation, code, completed steps, visible control candidates, and timing. It never replays uncertain input automatically.
 
@@ -23,7 +26,7 @@ Call `deepdive_run` with:
 - `app`: application selector exactly as returned by `cua.findApps`/`cua.listApps`, or an absolute `.exe` path.
 - `window` (optional): exact window ID or a literal title substring when the app has several windows. Omit it when the app has one visible titled window.
 - `steps`: 1–40 sequential operations.
-- `timeoutMs` (optional, default 90000), `locateTimeoutMs` (default 1500), `pollMs` (default 60), `maxElements` (default 800), `maxDepth` (default 24).
+- `timeoutMs` (optional, default 90000), `locateTimeoutMs` (default 1500), `pollMs` (default 60), `maxElements` (default 800), `maxDepth` (default 24), `waitMode` (default `auto`; `poll` or `events`).
 
 Example against the local test fixture:
 
@@ -54,14 +57,36 @@ All operations run sequentially on one window.
 |---|---|---|
 | `observe` | `show?`, `include?` (regex), `maxElements?`, `maxDepth?`, `details?` | Fresh accessibility read. `show: true` returns bounded lines from the snapshot; `include` filters them. Without `show`, it only refreshes the cache/count. |
 | `click` | `target`, `mode?` (`auto`/`invoke`/`pointer`), `action?`, `argument?`, `button?`, `count?`, `modifiers?`, `holdMs?`, `useSystemInput?` | `auto` invokes controls that expose `Invoke`; otherwise pointer-clicks the element in the background. Neutral defaults (`button:"left"`, `count:1`, `holdMs:0`, `useSystemInput:false`) still allow Invoke. Right/middle button, double-click, a positive hold, modifiers, or `useSystemInput:true` select the pointer route. `action` runs an exact UIA action such as `Toggle.Toggle` or `ExpandCollapse.Expand`. |
-| `fill` | `target`, `text`, `method?` (`auto`/`set`/`type`/`paste`), `verify?` | `auto` tries `setValue` on writable fields, checks the value, and falls back to focus, Ctrl+A, and typing/pasting when the value did not stick. Empty text clears the field. Unless `verify:false`, a fill that cannot confirm the resulting value fails with `FILL_UNVERIFIED`; an explicit unverified fill is labeled `(unverified)`. |
-| `press` | `key`, `modifiers?`, `target?` | Sends one key chord. With `target`, pointer-clicks that control first to focus it. |
-| `wait` | `until`, `timeoutMs?` (default 4000), `intervalMs?` | Polls fresh snapshots until every condition in `until` holds. |
-| `expect` | `until`, `timeoutMs?` (default 0) | Same check, treated as an assertion. A quick one-shot expect costs one read; pass `timeoutMs` to allow a transition. |
+| `fill` | `target`, `text`, `method?` (`auto`/`set`/`type`/`paste`), `verify?`, `advance?` (`none`/`tab`/`enter`/`shift+tab`) | `auto` tries `setValue` on writable fields, checks the value, and falls back to focus, Ctrl+A, and typing/pasting when the value did not stick. Empty text clears the field. `advance` sends the chosen key only after a successful fill/verification. Unless `verify:false`, a fill that cannot confirm the resulting value fails with `FILL_UNVERIFIED`; an explicit unverified fill is labeled `(unverified)`. |
+| `press` | `key?`, `modifiers?`, `repeat?` (1–20), `keys?` (`[{key, modifiers?, repeat?}]`), `target?` | Sends one chord or a bounded keyboard macro in order. `keys` accepts 1–20 chords and at most 30 presses after expansion. With `target`, focuses that control once (pointer-click only if not already focused), then runs the whole macro. |
+| `wait` | `until`, `timeoutMs?` (default 4000), `intervalMs?`, `waitMode?` (`auto`/`poll`/`events`) | Reads until every condition in `until` holds. `auto`/`poll` use full snapshots with adaptive 60→160 ms backoff; `events` uses `showDiff` notifications and confirms each change with a full read. |
+| `expect` | `until`, `timeoutMs?` (default 0), `intervalMs?`, `waitMode?` | Same check, treated as an assertion. A quick one-shot expect costs one read; pass `timeoutMs` to allow a transition. `waitMode` is accepted for multi-read expectations. |
 | `scroll` | `direction` (`up`/`down`/`left`/`right`), `lines?` | Wheel-scrolls at the window center (relative coordinates 500,500). |
 | `screenshot` | `show?` (default true) | Captures via CUA. The image is attached to the tool result unless `show: false`. |
 
 `wait`/`expect` conditions are ANDed: `text` (literal), `regex`, `absent` (negates `text`/`regex`), `target`, `targetGone`, and `stableMs` (tree text unchanged for that duration).
+
+### P0 additions (v1.1)
+
+**Event-driven waits.** Set `waitMode: "events"` on a `wait`/`expect` step, or the top-level `waitMode`. The engine arms `showDiff`, treats notifications as change hints, fetches one full snapshot for the decision, and confirms `stableMs` with a full read. If a provider keeps returning full trees for diff probes, it falls back to bounded polling for the remaining timeout. Live Windows 1.1 measurements are recorded in [BENCHMARK.md](docs/BENCHMARK.md); the tested provider's `showDiff` probes were not faster than full reads, so `auto` stays on polling.
+
+**Keyboard macro example:**
+
+```json
+{
+  "op": "press",
+  "keys": [
+    { "key": "Tab" },
+    { "key": "Tab" },
+    { "key": "Enter", "repeat": 2 },
+    { "key": "a", "modifiers": ["ctrl"] }
+  ]
+}
+```
+
+`fill` can also carry the next navigation key: `{ "op": "fill", "target": { "automationId": "name" }, "text": "Ada Lovelace", "advance": "tab" }`. Tab order depends on the application; when the next control is not known to follow the field, keep an explicit `press` or locator instead of assuming `advance` reaches it.
+
+**Timing output.** Each step line ends with a compact breakdown such as `(848 ms · read 370ms/2 · diff 474ms/3 · act 0ms · wait 3ms)` where `read`/`diff` are milliseconds/full-read-count and milliseconds/diff-probe-count. The aggregate `Timing:` line also shows app-selection time and native calls by kind, e.g. `actions 2245 ms [invoke 2×/965ms, setValue 2×/1080ms, pressKey 1×/130ms]`.
 
 ### Locators
 
@@ -81,11 +106,11 @@ A `target` is either a shorthand string or an object:
 A successful result looks like:
 
 ```text
-DeepDive completed: 431 ms wall (engine 418 ms); 7 step(s) executed in one tool call.
-Window: "DeepDive Fixture - ... Microsoft Edge" [1640852]
-1. click [increment]: invoke → Button "Increment" automationId="increment" [Invoke] (13 ms)
-...
-Timing: total 418 ms · AX reads 214 ms · actions 54 ms · wait gaps 85 ms. Work: 7 step(s) in one call · 4 action(s) · 6 read(s).
+DeepDive completed: 2407 ms wall (engine 2374 ms); 2 step(s) executed in one tool call.
+Window: "DeepDive Fixture - ... Microsoft Edge" [3934748]
+1. click [delayed status]: invoke → Button "Delayed status" automationId="delayed" [Invoke] (614 ms · read 195ms/1 · act 417ms)
+2. wait [event-driven settle]: satisfied: text "Ready after delay" (event-driven, 3 diff probe(s)) (848 ms · read 370ms/2 · diff 474ms/3 · wait 3ms)
+Timing: total 2374 ms · app select 822 ms · full AX 565 ms (3×) · diff probes 474 ms (3×) · actions 417 ms [invoke 1×/417ms] · wait gaps 3 ms. Work: 2 step(s) in one call · 1 action(s) · 3 full read(s) · 3 diff probe(s) · 1 event-driven wait(s) · 1 wait check(s).
 Observation from step 8 (66 elements, window "..."):
   - Button "Save" automationId="save" patterns=["Invoke"] ...
 ```
@@ -110,8 +135,8 @@ On failure the tool returns an error result containing the failed step, code, co
 DeepDive is distributed as the public DSH bundle `dsh-deepdive` from <https://github.com/jfxia/DeepDive>. It has no runtime dependencies or install scripts.
 
 - **DSH Desktop:** open **Plugins → Add plugin** and supply the repository URL `https://github.com/jfxia/DeepDive`, or use the pinned release tarball below.
-- **dsh web / CLI:** run `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive/releases/download/v1.0.0/dsh-deepdive-1.0.0.tgz` with your profile name (for example `web`), then restart the host if prompted. The GitHub repository URL `https://github.com/jfxia/DeepDive` is the source-install alternative.
-- **Agent-driven install:** `plugin_manager({ action: "install_bundle", target: "https://github.com/jfxia/DeepDive/releases/download/v1.0.0/dsh-deepdive-1.0.0.tgz" })`.
+- **dsh web / CLI:** run `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive/releases/download/v1.1.0/dsh-deepdive-1.1.0.tgz` with your profile name (for example `web`), then restart the host if prompted. The GitHub repository URL `https://github.com/jfxia/DeepDive` is the source-install alternative.
+- **Agent-driven install:** `plugin_manager({ action: "install_bundle", target: "https://github.com/jfxia/DeepDive/releases/download/v1.1.0/dsh-deepdive-1.1.0.tgz" })`.
 - **Local checkout development:** install this directory through Plugin Manager's local-directory flow so edits reload from the linked bundle.
 
 The bundle manifest selects `dsh-deepdive` and inserts the `deepdive` Host row. The tool registration belongs to the plugin's Cordis context and is removed when the bundle is disabled or unloaded. Installing or enabling the plugin does not change CUA grants or profile permissions.
@@ -140,7 +165,7 @@ Run the suite (Node 24+, no dependencies):
 npm test
 ```
 
-or `node test/deepdive.test.mjs` directly. The `node --test` CLI spawns subprocesses that can be denied in DSH's Windows sandbox, so the npm script uses Node's in-process test runner entry point. The 21 tests cover the one-call happy path, UIA-first route selection with neutral defaults, setValue fallback, strict verification refusal and explicit unverified fills, focused typing, focused-press cache invalidation, paste flow, delayed and stable waits, ambiguity/nth, stale-observation clearing, windows, locked session, validation, payload extraction, Host image forwarding, and failure formatting.
+or `node test/deepdive.test.mjs` directly. The `node --test` CLI spawns subprocesses that can be denied in DSH's Windows sandbox, so the npm script uses Node's in-process test runner entry point. The 26 tests cover the one-call happy path, UIA-first route selection with neutral defaults, setValue fallback, strict verification refusal and explicit unverified fills, focused typing, focused-press cache invalidation, `fill.advance`, `press.keys` macros, event-driven waits with fallback, per-step timing, paste flow, delayed and stable waits, ambiguity/nth, stale-observation clearing, windows, locked session, validation, payload extraction, Host image forwarding, and failure formatting.
 
 `npm run check` validates the manifest, resources, locale metadata, detail documents, and package file closure.
 

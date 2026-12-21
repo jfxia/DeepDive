@@ -19,9 +19,17 @@ export function createMockCua(options = {}) {
     capabilities: { platform: 'windows', sessionLocked: false, methods: ['invoke', 'setValue', 'typeText', 'paste', 'pressKey', 'click', 'scroll', 'screenshot'] },
     readDelayMs: options.readDelayMs ?? 0,
     failRead: options.failRead ?? false,
+    ignoreShowDiff: options.ignoreShowDiff ?? false,
+    diffArmed: false,
+    diffKey: undefined,
+    pendingNotifications: [],
+    focusOrder: ['1/name', '1/notes', '1/stubborn', '1/twin1', '1/twin2'],
   };
 
   const record = (op, value) => state.log.push({ op, ...value });
+  const notify = text => {
+    if (state.diffArmed) state.pendingNotifications.push(text);
+  };
 
   function makeTree() {
     const lines = [
@@ -74,7 +82,10 @@ export function createMockCua(options = {}) {
       state.status = 'Status: Working';
       const expected = state.status;
       setTimeout(() => {
-        if (state.status === expected) state.status = 'Status: Ready after delay';
+        if (state.status === expected) {
+          state.status = 'Status: Ready after delay';
+          notify('PropertyChanged [status] "Status: Ready after delay"');
+        }
       }, state.delayedMs);
     } else if (id === '1/save') {
       const savedName = state.fields.name;
@@ -92,20 +103,37 @@ export function createMockCua(options = {}) {
       state.toggled = true;
       state.status = 'Status: Toggled';
     }
+    notify(`ChildrenReordered [${id}] ${state.status}`);
   }
 
-  async function settleRead() {
+  async function settleRead(opts = {}) {
     state.reads += 1;
     if (state.readDelayMs > 0) await new Promise(resolve => setTimeout(resolve, state.readDelayMs));
     if (state.failRead) throw new Error('mock accessibility read failure');
+    if (opts.showDiff === true && !state.ignoreShowDiff) {
+      const key = JSON.stringify({ maxElements: opts.maxElements ?? null, maxDepth: opts.maxDepth ?? null, details: opts.details ?? false });
+      if (!state.diffArmed || state.diffKey !== key) {
+        state.diffArmed = true;
+        state.diffKey = key;
+        state.pendingNotifications.length = 0;
+        return { kind: 'full', text: makeTree() };
+      }
+      const pending = state.pendingNotifications.splice(0);
+      if (pending.length > 0) return { kind: 'changed', text: pending.join('\n') };
+      return { kind: 'none', text: 'No UIA notifications received.' };
+    }
+    state.diffArmed = false;
+    state.diffKey = undefined;
+    state.pendingNotifications.length = 0;
+    return { kind: 'full', text: makeTree() };
   }
 
   const win = {
     windowId: 'mock-1',
     async getAccessibilityTree(opts) {
-      record('getAccessibilityTree', opts);
-      await settleRead();
-      return makeTree();
+      const result = await settleRead(opts);
+      record('getAccessibilityTree', { ...opts, __mockResult: result.kind });
+      return result.text;
     },
     async getScreenshot() {
       record('getScreenshot', {});
@@ -126,6 +154,7 @@ export function createMockCua(options = {}) {
       if (readValueById(id) !== undefined) {
         state.focused = id;
         state.selectAll = false;
+        notify(`PropertyChanged [focused] ${id}`);
       } else if (options.backgroundClickActivates !== false) {
         activate(id);
       }
@@ -133,7 +162,10 @@ export function createMockCua(options = {}) {
     },
     async setValue(id, value) {
       record('setValue', { id, value });
-      if (!state.setValueIgnored.has(id)) writeValueById(id, value);
+      if (!state.setValueIgnored.has(id)) {
+        writeValueById(id, value);
+        notify(`ValueChanged [${id}] ${value}`);
+      }
       return { dispatched: true };
     },
     async typeText(text) {
@@ -142,6 +174,7 @@ export function createMockCua(options = {}) {
         const current = readValueById(state.focused) ?? '';
         writeValueById(state.focused, state.selectAll ? text : current + text);
         state.selectAll = false;
+        notify(`ValueChanged [${state.focused}]`);
       }
       return { dispatched: true };
     },
@@ -150,6 +183,7 @@ export function createMockCua(options = {}) {
       if (state.focused !== undefined) {
         writeValueById(state.focused, text);
         state.selectAll = false;
+        notify(`ValueChanged [${state.focused}]`);
       }
       return { dispatched: true };
     },
@@ -159,8 +193,18 @@ export function createMockCua(options = {}) {
       if (mods.includes('ctrl') && String(key).toLowerCase() === 'a') {
         state.selectAll = true;
       } else if (key === 'Backspace') {
-        if (state.focused !== undefined) writeValueById(state.focused, '');
+        if (state.focused !== undefined) {
+          writeValueById(state.focused, '');
+          notify(`ValueChanged [${state.focused}]`);
+        }
         state.selectAll = false;
+      } else if (key === 'Tab') {
+        const order = state.focusOrder;
+        const current = order.indexOf(state.focused);
+        const step = mods.includes('shift') ? -1 : 1;
+        state.focused = order[(current < 0 ? 0 : current + step + order.length) % order.length];
+        state.selectAll = false;
+        notify(`PropertyChanged [focused] ${state.focused}`);
       } else if (key === 'Enter') {
         state.enterCount = (state.enterCount ?? 0) + 1;
       }

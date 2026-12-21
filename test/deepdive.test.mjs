@@ -49,7 +49,20 @@ test('happy path: one plan invokes, fills via setValue, saves, waits, and return
   assert.equal(payload.stats.steps, 7);
   assert.equal(payload.stats.actions, 4);
   assert.ok(payload.stats.reads >= 5);
+  assert.equal(payload.stats.fullReads + payload.stats.diffReads, payload.stats.reads);
   assert.ok(payload.timing.totalMs >= 0);
+  assert.ok(payload.timing.appSelectMs >= 0);
+  assert.equal(payload.timing.readMs + payload.timing.diffReadMs + payload.timing.actionMs + payload.timing.waitMs + payload.timing.screenshotMs <= payload.timing.totalMs + 25, true);
+  assert.equal(payload.timing.actionsByKind.invoke.count, 2);
+  assert.equal(payload.timing.actionsByKind.setValue.count, 2);
+  assert.ok(payload.timing.actionsByKind.setValue.ms >= 0);
+  assert.equal(payload.steps[0].timing.fullReads, 1);
+  assert.ok(payload.steps[0].timing.fullReadMs >= 0);
+  assert.ok(payload.steps[0].timing.actionMs >= 0);
+  const formatted = formatSuccess(payload);
+  assert.match(formatted, /read \d+ms\/\d+/);
+  assert.match(formatted, /invoke 2×/);
+  assert.match(formatted, /setValue 2×/);
 });
 
 test('fill falls back to focus + replace + typeText when setValue does not stick', async () => {
@@ -154,11 +167,100 @@ test('click auto keeps UIA Invoke when explicit neutral pointer defaults are sup
   assert.equal(payload.steps[0].via, 'invoke');
 });
 
+test('fill advance sends Tab after verification, so the next focused field needs no focus click', async () => {
+  const { state, payload } = await run(base([
+    { op: 'click', target: { automationId: 'name' }, mode: 'pointer' },
+    { op: 'fill', target: { automationId: 'name' }, text: 'Ada Lovelace', advance: 'tab' },
+    { op: 'fill', target: { automationId: 'notes' }, text: 'Next field without a click' },
+    { op: 'press', key: 'Enter', repeat: 2 },
+  ]));
+  assert.equal(payload.ok, true, JSON.stringify(payload.error));
+  assert.equal(state.fields.name, 'Ada Lovelace');
+  assert.equal(state.fields.notes, 'Next field without a click');
+  assert.equal(state.enterCount, 2);
+  const notesClicks = state.log.filter(entry => entry.op === 'click' && entry.id === '1/notes');
+  assert.equal(notesClicks.length, 0, 'advance:tab should make the next field already focused');
+  assert.equal(payload.steps[1].via, 'focused+typeText');
+  assert.match(payload.steps[1].detail, /advance tab/);
+  assert.equal(payload.steps[2].via, 'focused+typeText');
+  assert.ok(state.log.some(entry => entry.op === 'pressKey' && entry.key === 'Tab'));
+  assert.equal(payload.timing.actionsByKind.pressKey.count, 5, 'both Ctrl+A presses, the Tab advance, and Enter ×2 are timed individually');
+});
+
+test('press keys executes a bounded keyboard macro without extra model steps or focus clicks', async () => {
+  const { state, payload } = await run(base([
+    { op: 'press', keys: [{ key: 'Tab' }, { key: 'Tab' }, { key: 'Enter', repeat: 2 }, { key: 'a', modifiers: ['ctrl'] }] },
+  ]));
+  assert.equal(payload.ok, true, JSON.stringify(payload.error));
+  assert.equal(payload.steps[0].via, 'keyboard-macro');
+  assert.match(payload.steps[0].detail, /keyboard macro \[Tab, Tab, Enter ×2, Ctrl\+A\]/);
+  assert.equal(state.enterCount, 2);
+  const presses = state.log.filter(entry => entry.op === 'pressKey').map(entry => [entry.key, entry.modifiers]);
+  assert.deepEqual(presses, [['Tab', []], ['Tab', []], ['Enter', []], ['Enter', []], ['a', ['ctrl']]]);
+  assert.equal(payload.timing.actionsByKind.pressKey.count, 5);
+  assert.equal(payload.timing.actionsByKind.pressKey.ms >= 0, true);
+  assert.equal(state.log.some(entry => entry.op === 'click'), false);
+});
+
+test('waitMode poll/events/auto select the documented watch strategy', async () => {
+  const polled = await run(base([
+    { op: 'click', target: { automationId: 'delayed' } },
+    { op: 'wait', until: { text: 'Ready after delay' }, timeoutMs: 1200, intervalMs: 20, waitMode: 'poll' },
+  ]), { delayedMs: 70 });
+  assert.equal(polled.payload.ok, true, JSON.stringify(polled.payload.error));
+  assert.equal(polled.state.log.some(entry => entry.op === 'getAccessibilityTree' && entry.showDiff === true), false);
+  assert.equal(polled.payload.stats.eventWaits, 0);
+  assert.match(polled.payload.steps[1].detail, /satisfied: text/);
+  assert.doesNotMatch(polled.payload.steps[1].detail, /event-driven/);
+
+  const autoLong = await run(base([
+    { op: 'click', target: { automationId: 'delayed' } },
+    { op: 'wait', until: { text: 'Ready after delay' }, timeoutMs: 1200, intervalMs: 20 },
+  ]), { delayedMs: 50 });
+  assert.equal(autoLong.payload.ok, true, JSON.stringify(autoLong.payload.error));
+  assert.equal(autoLong.state.log.some(entry => entry.op === 'getAccessibilityTree' && entry.showDiff === true), false, 'auto keeps the measured-fast full polling path');
+  assert.equal(autoLong.payload.stats.eventWaits, 0);
+  assert.doesNotMatch(autoLong.payload.steps[1].detail, /event-driven/);
+
+  const forcedEvents = await run(base([
+    { op: 'click', target: { automationId: 'delayed' } },
+    { op: 'wait', until: { text: 'Ready after delay' }, timeoutMs: 250, waitMode: 'events' },
+  ]), { delayedMs: 40 });
+  assert.equal(forcedEvents.payload.ok, true, JSON.stringify(forcedEvents.payload.error));
+  assert.ok(forcedEvents.payload.stats.eventWaits >= 1);
+  assert.ok(forcedEvents.payload.stats.diffReads >= 1);
+  assert.match(forcedEvents.payload.steps[1].detail, /event-driven/);
+});
+
+test('event-driven waits time out cleanly and never mistake notifications for full snapshots', async () => {
+  const { payload, state } = await run(base([
+    { op: 'wait', until: { text: 'This state never arrives' }, timeoutMs: 180, waitMode: 'events' },
+  ]));
+  assert.equal(payload.ok, false);
+  assert.equal(payload.error.code, 'WAIT_TIMEOUT');
+  assert.match(payload.error.message, /Timed out after 180 ms/);
+  assert.ok(payload.stats.diffReads >= 1);
+  const diffEntries = state.log.filter(entry => entry.op === 'getAccessibilityTree' && entry.showDiff === true);
+  assert.ok(diffEntries.length >= 1);
+  assert.ok(diffEntries.some(entry => entry.__mockResult === 'none'));
+});
+
+test('event-driven waits fall back to bounded polling when a provider ignores showDiff', async () => {
+  const { payload, state } = await run(base([
+    { op: 'click', target: { automationId: 'delayed' } },
+    { op: 'wait', until: { text: 'Ready after delay' }, timeoutMs: 800, waitMode: 'events', intervalMs: 20 },
+  ]), { delayedMs: 60, ignoreShowDiff: true });
+  assert.equal(payload.ok, true, JSON.stringify(payload.error));
+  assert.equal(state.status, 'Status: Ready after delay');
+  assert.equal(payload.stats.diffReads, 0);
+  assert.doesNotMatch(payload.steps[1].detail, /event-driven/);
+});
+
 test('wait polls through a delayed UI transition and expect confirms without another delay', async () => {
   const started = Date.now();
   const { state, payload } = await run(base([
     { op: 'click', target: { automationId: 'delayed' } },
-    { op: 'wait', until: { text: 'Ready after delay' }, timeoutMs: 1200, intervalMs: 20 },
+    { op: 'wait', until: { text: 'Ready after delay' }, timeoutMs: 1200, intervalMs: 20, waitMode: 'events' },
     { op: 'expect', until: { text: 'Status: Ready after delay' } },
     { op: 'expect', until: { text: 'Status: Working', absent: true } },
   ]), { delayedMs: 90 });
@@ -167,7 +269,11 @@ test('wait polls through a delayed UI transition and expect confirms without ano
   assert.ok(Date.now() - started >= 80);
   assert.equal(payload.stats.waits, 3);
   assert.match(payload.steps[1].detail, /satisfied: text "Ready after delay"/);
+  assert.match(payload.steps[1].detail, /event-driven/);
   assert.match(payload.steps[2].detail, /confirmed:/);
+  assert.ok(payload.stats.eventWaits >= 1);
+  assert.ok(payload.stats.diffReads >= 1);
+  assert.ok(state.log.some(entry => entry.op === 'getAccessibilityTree' && entry.showDiff === true));
 });
 
 test('ambiguous locators fail with candidates, nth disambiguates, and fill prefers the writable Edit over matching Text', async () => {
@@ -196,7 +302,7 @@ test('pattern action, focus-and-press, scroll, and stable wait are supported', a
     { op: 'expect', until: { text: 'Status: Toggled' } },
     { op: 'press', target: { automationId: 'name' }, key: 'x', modifiers: ['shift'] },
     { op: 'scroll', direction: 'down', lines: 4 },
-    { op: 'wait', until: { stableMs: 120 }, timeoutMs: 800, intervalMs: 20 },
+    { op: 'wait', until: { stableMs: 120 }, timeoutMs: 800, intervalMs: 20, waitMode: 'events' },
   ]));
   assert.equal(payload.ok, true, JSON.stringify(payload.error));
   assert.equal(state.toggled, true);
@@ -204,6 +310,9 @@ test('pattern action, focus-and-press, scroll, and stable wait are supported', a
   assert.ok(state.log.some(entry => entry.op === 'pressKey' && entry.key === 'x' && entry.modifiers.includes('shift')));
   assert.deepEqual(state.lastScroll, { x: 500, y: 500, relative: true, deltaLinesX: 0, deltaLinesY: -4 });
   assert.equal(payload.steps[4].via, 'wait');
+  assert.match(payload.steps[4].detail, /event-driven/);
+  assert.ok(payload.stats.eventWaits >= 1);
+  assert.ok(payload.stats.diffReads >= 1);
 });
 
 test('failure preserves completed steps, the failed step number, nearby candidates, and no replay', async () => {
@@ -308,9 +417,21 @@ test('normalizePlan applies defaults and rejects malformed or ambiguous plans wi
   assert.equal(plan.pollMs, DEFAULTS.pollMs);
   assert.equal(plan.maxElements, DEFAULTS.maxElements);
   assert.equal(plan.maxDepth, DEFAULTS.maxDepth);
+  assert.equal(plan.waitMode, 'auto');
   assert.equal(plan.steps[0].op, 'observe');
   const shorthand = normalizePlan(base([{ op: 'click', target: { text: 'Save', nth: 0 } }]));
   assert.deepEqual(shorthand.steps[0].target, { text: 'Save', match: 'contains', nth: 0 });
+  const macros = normalizePlan(base([
+    { op: 'fill', target: 'Name', text: 'Ada', advance: 'tab' },
+    { op: 'press', keys: [{ key: 'Tab' }, { key: 'Enter', repeat: 2, modifiers: [] }] },
+    { op: 'wait', until: { text: 'Ready' }, waitMode: 'events' },
+  ], { waitMode: 'auto' }));
+  assert.equal(macros.steps[0].advance, 'tab');
+  assert.deepEqual(macros.steps[1].keys, [
+    { key: 'Tab', repeat: 1 },
+    { key: 'Enter', modifiers: [], repeat: 2 },
+  ]);
+  assert.equal(macros.steps[2].waitMode, 'events');
 
   const bad = [
     [{ ...base([]), steps: [] }, /1–40/],
@@ -323,6 +444,15 @@ test('normalizePlan applies defaults and rejects malformed or ambiguous plans wi
     [base([{ op: 'fill', target: 'Name', text: 'x', method: 'teleport' }]), /method must be one of/],
     [base([{ op: 'press', key: 'x', modifiers: ['win'] }]), /is not a supported modifier/],
     [base([{ op: 'press', key: 'x', modifiers: ['ctrl', 'control'] }]), /duplicate modifier/],
+    [base([{ op: 'press' }]), /exactly one of key or keys/],
+    [base([{ op: 'press', key: 'x', keys: [{ key: 'Tab' }] }]), /exactly one of key or keys/],
+    [base([{ op: 'press', keys: [] }]), /1–20 key chords/],
+    [base([{ op: 'press', key: 'Tab', repeat: 21 }]), /between 1 and 20/],
+    [base([{ op: 'press', keys: [{ key: 'Enter', repeat: 20 }, { key: 'Tab', repeat: 11 }] }]), /limit 30/],
+    [base([{ op: 'press', keys: [{ key: 'Tab' }], modifiers: ['ctrl'] }]), /belong inside each keys/],
+    [base([{ op: 'fill', target: 'Name', text: 'x', advance: 'jump' }]), /advance must be one of/],
+    [base([{ op: 'wait', until: { text: 'x' }, waitMode: 'telepathy' }]), /waitMode must be one of/],
+    [{ ...base([{ op: 'observe' }]), waitMode: 'telepathy' }, /waitMode must be one of/],
     [base([{ op: 'wait', until: {} }]), /needs at least one condition/],
     [base([{ op: 'wait', until: { absent: true } }]), /absent only applies/],
     [base([{ op: 'observe', include: '[' }]), /not a valid regular expression/],

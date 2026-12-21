@@ -22,9 +22,12 @@ export async function engineMain(cua, plan, inspect) {
   const blankTiming = () => ({
     totalMs: 0,
     readMs: 0,
+    diffReadMs: 0,
+    appSelectMs: 0,
     actionMs: 0,
     waitMs: 0,
     screenshotMs: 0,
+    actionsByKind: {},
   });
   const state = {
     app: undefined,
@@ -35,8 +38,18 @@ export async function engineMain(cua, plan, inspect) {
     treeFresh: false,
     reads: 0,
     readMs: 0,
+    fullReads: 0,
+    fullReadMs: 0,
+    diffReads: 0,
+    diffReadMs: 0,
+    diffChanges: 0,
+    diffIdle: 0,
+    diffArmed: false,
+    eventWaits: 0,
+    appSelectMs: 0,
     actions: 0,
     actionMs: 0,
+    actionStats: {},
     waits: 0,
     waitMs: 0,
     screenshots: 0,
@@ -67,6 +80,79 @@ export async function engineMain(cua, plan, inspect) {
   function clip(value, max) {
     const text = String(value ?? '');
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  }
+
+  function recordNative(kind, ms) {
+    const bucket = state.actionStats[kind] ?? (state.actionStats[kind] = { count: 0, ms: 0 });
+    bucket.count += 1;
+    bucket.ms += ms;
+    if (kind !== 'screenshot') state.actionMs += ms;
+  }
+
+  async function timedNative(kind, fn) {
+    const nativeStarted = now();
+    try {
+      return await fn();
+    } finally {
+      recordNative(kind, now() - nativeStarted);
+    }
+  }
+
+  function makeTiming(startedAt) {
+    const actionsByKind = {};
+    for (const [kind, bucket] of Object.entries(state.actionStats)) {
+      actionsByKind[kind] = { count: bucket.count, ms: bucket.ms };
+    }
+    return {
+      totalMs: now() - startedAt,
+      appSelectMs: state.appSelectMs,
+      readMs: state.fullReadMs,
+      diffReadMs: state.diffReadMs,
+      actionMs: state.actionMs,
+      waitMs: state.waitMs,
+      screenshotMs: state.screenshotMs,
+      actionsByKind,
+    };
+  }
+
+  function makeStats() {
+    return {
+      steps: payload.steps.length,
+      actions: state.actions,
+      reads: state.reads,
+      fullReads: state.fullReads,
+      diffReads: state.diffReads,
+      diffChanges: state.diffChanges,
+      eventWaits: state.eventWaits,
+      waits: state.waits,
+      screenshots: state.screenshots,
+    };
+  }
+
+  function timingMark() {
+    return {
+      at: now(),
+      fullReadMs: state.fullReadMs,
+      diffReadMs: state.diffReadMs,
+      actionMs: state.actionMs,
+      waitMs: state.waitMs,
+      screenshotMs: state.screenshotMs,
+      fullReads: state.fullReads,
+      diffReads: state.diffReads,
+    };
+  }
+
+  function timingDelta(mark) {
+    return {
+      ms: now() - mark.at,
+      fullReadMs: state.fullReadMs - mark.fullReadMs,
+      diffReadMs: state.diffReadMs - mark.diffReadMs,
+      actionMs: state.actionMs - mark.actionMs,
+      waitMs: state.waitMs - mark.waitMs,
+      screenshotMs: state.screenshotMs - mark.screenshotMs,
+      fullReads: state.fullReads - mark.fullReads,
+      diffReads: state.diffReads - mark.diffReads,
+    };
   }
 
   function normalize(value) {
@@ -318,12 +404,71 @@ export async function engineMain(cua, plan, inspect) {
       state.treeFresh = false;
       throw err('READ_FAILED', `Accessibility read failed: ${error?.message ?? String(error)}`);
     }
-    state.readMs += now() - readStarted;
+    const elapsed = now() - readStarted;
+    state.readMs += elapsed;
+    state.fullReadMs += elapsed;
+    state.fullReads += 1;
     state.reads += 1;
+    state.diffArmed = false;
     state.tree = String(raw ?? '');
     state.elements = parseTree(state.tree);
     state.treeFresh = true;
     return state;
+  }
+
+  function classifyWatchText(raw) {
+    const text = String(raw ?? '');
+    const trimmed = text.trim();
+    const tooLarge = 'Diff too large. Showing the current tree instead.';
+    if (trimmed.startsWith(tooLarge)) {
+      const newline = text.indexOf('\n');
+      return { kind: 'full', tree: newline >= 0 ? text.slice(newline + 1) : '' };
+    }
+    if (trimmed.startsWith('- [')) return { kind: 'full', tree: text };
+    if (trimmed === '' || /^No UIA notifications received\.?$/i.test(trimmed)) return { kind: 'none', raw: text };
+    return { kind: 'changed', raw: text };
+  }
+
+  async function watchRead(options) {
+    checkBudget();
+    const opts = options ?? {};
+    const limits = opts.limits ?? { maxElements: defaults.maxElements, maxDepth: defaults.maxDepth };
+    const readStarted = now();
+    let raw;
+    try {
+      raw = await state.win.getAccessibilityTree({
+        maxElements: limits.maxElements,
+        maxDepth: limits.maxDepth,
+        details: opts.details ?? false,
+        showDiff: true,
+      });
+    } catch (error) {
+      state.diffArmed = false;
+      state.treeFresh = false;
+      throw err('READ_FAILED', `Accessibility watch read failed: ${error?.message ?? String(error)}`);
+    }
+    const elapsed = now() - readStarted;
+    state.readMs += elapsed;
+    state.reads += 1;
+    const parsed = classifyWatchText(raw);
+    if (parsed.kind === 'full') {
+      state.fullReadMs += elapsed;
+      state.fullReads += 1;
+      state.diffArmed = true;
+      state.tree = parsed.tree;
+      state.elements = parseTree(state.tree);
+      state.treeFresh = true;
+      return { kind: 'full', elapsed };
+    }
+    state.diffReadMs += elapsed;
+    state.diffReads += 1;
+    state.diffArmed = true;
+    if (parsed.kind === 'changed') {
+      state.diffChanges += 1;
+      return { kind: 'changed', elapsed, raw: parsed.raw };
+    }
+    state.diffIdle += 1;
+    return { kind: 'none', elapsed };
   }
 
   async function locate(locator, purpose, timeoutMs) {
@@ -396,7 +541,7 @@ export async function engineMain(cua, plan, inspect) {
     return checks;
   }
 
-  async function waitFor(until, timeoutMs, intervalMs, mode) {
+  async function waitForPoll(until, timeoutMs, intervalMs, mode) {
     const waitStarted = now();
     const readMsBeforeWait = state.readMs;
     const deadline = Math.min(waitStarted + timeoutMs, overallDeadline);
@@ -422,7 +567,7 @@ export async function engineMain(cua, plan, inspect) {
         // idle/backoff gaps belong to waitMs.
         state.waitMs += Math.max(0, elapsed - (state.readMs - readMsBeforeWait));
         state.waits += 1;
-        return { ms: elapsed, summary: waitConditionSummary(until) };
+        return { ms: elapsed, summary: waitConditionSummary(until), waitMode: 'poll', diffProbes: 0 };
       }
       previousReason = failed !== undefined
         ? `condition not met: ${failed.label}`
@@ -440,6 +585,133 @@ export async function engineMain(cua, plan, inspect) {
       else if (until.stableMs !== undefined) delay = Math.min(delay, Math.max(25, Math.floor(until.stableMs / 4)));
       else delay = Math.min(160, Math.round(delay * 1.5));
     }
+  }
+
+  async function waitForEvents(until, timeoutMs, intervalMs, mode) {
+    const waitStarted = now();
+    const readMsBeforeWait = state.readMs;
+    const deadline = Math.min(waitStarted + timeoutMs, overallDeadline);
+    let lastSnapshot = state.treeFresh ? state.tree : undefined;
+    let stableSince = waitStarted;
+    let previousReason = '';
+    let lastCandidates = [];
+    let diffProbes = 0;
+    let needsEvaluation = true;
+    let repeatedFullReads = 0;
+
+    const timeout = () => {
+      const prefix = mode === 'expect' ? 'Expectation failed' : `Timed out after ${timeoutMs} ms`;
+      throw err(mode === 'expect' ? 'EXPECTATION_FAILED' : 'WAIT_TIMEOUT', `${prefix}: ${waitConditionSummary(until)} (${previousReason})`, {
+        candidates: lastCandidates.length > 0 ? lastCandidates : outline(state.elements, 8),
+        remaining: timeoutMs,
+      });
+    };
+
+    while (true) {
+      if (!state.treeFresh) {
+        if (!state.diffArmed) {
+          // Starting from a disarmed listener (the common case after an
+          // action), one showDiff read both returns the full observed tree
+          // and opens the change subscription. Do not spend a separate full
+          // read first.
+          const loaded = await watchRead({ details: false });
+          if (loaded.kind === 'full') {
+            needsEvaluation = true;
+          } else {
+            // A provider can still return a notification here despite the
+            // disarmed bookkeeping. Resynchronise with a full snapshot.
+            await readTree();
+            needsEvaluation = true;
+          }
+        } else {
+          // A mutation left a stale tree while the listener stayed armed;
+          // read a trustworthy full snapshot before evaluating.
+          await readTree();
+          needsEvaluation = true;
+        }
+      }
+      if (needsEvaluation) {
+        const at = now();
+        if (state.tree !== lastSnapshot) {
+          lastSnapshot = state.tree;
+          stableSince = at;
+        }
+        const checks = evaluateCondition(until);
+        const failed = checks.find(check => !check.good);
+        if (failed !== undefined) lastCandidates = failed.candidates?.map(candidate => candidate.summary) ?? [];
+        const stableGood = until.stableMs === undefined || (at - stableSince) >= until.stableMs;
+        if (failed === undefined && stableGood) {
+          const elapsed = at - waitStarted;
+          state.waitMs += Math.max(0, elapsed - (state.readMs - readMsBeforeWait));
+          state.waits += 1;
+          state.eventWaits += 1;
+          return { ms: elapsed, summary: waitConditionSummary(until), waitMode: 'events', diffProbes };
+        }
+        previousReason = failed !== undefined
+          ? `condition not met: ${failed.label}`
+          : `tree has not stayed unchanged for ${until.stableMs} ms`;
+        if (at >= deadline) timeout();
+        // Once the requested quiet period has elapsed, confirm with a fresh
+        // full read: missing UIA notifications alone are not proof of
+        // stability on every provider.
+        if (failed === undefined && until.stableMs !== undefined && (at - stableSince) >= until.stableMs) {
+          await readTree();
+          needsEvaluation = true;
+          continue;
+        }
+        needsEvaluation = false;
+      }
+
+      const watched = await watchRead({ details: false });
+      if (watched.kind === 'full') {
+        needsEvaluation = state.tree !== lastSnapshot;
+        if (!needsEvaluation) {
+          repeatedFullReads += 1;
+          if (repeatedFullReads >= 2) {
+            // The provider keeps returning complete trees for showDiff probes
+            // (unsupported notifications, or every diff exceeded the limit).
+            // Fall back to ordinary bounded polling for the remaining time.
+            const remaining = deadline - now();
+            if (remaining <= 0) timeout();
+            const polled = await waitForPoll(until, remaining, intervalMs, mode);
+            return { ms: now() - waitStarted, summary: polled.summary, waitMode: 'poll-fallback', diffProbes };
+          }
+          if (now() >= deadline) timeout();
+        } else {
+          repeatedFullReads = 0;
+        }
+        continue;
+      }
+      repeatedFullReads = 0;
+      diffProbes += 1;
+      if (watched.kind === 'changed') {
+        // A notification is a change hint, not a complete tree. Confirm with
+        // one full read and evaluate against that trustworthy snapshot.
+        await readTree();
+        needsEvaluation = true;
+        continue;
+      }
+      // No notification in this interval. Native providers already wait for
+      // notifications; tiny mocks/providers that return immediately still
+      // yield briefly to avoid a hot spin loop.
+      if (watched.elapsed < 15) await sleep(15 - watched.elapsed);
+      if (until.stableMs !== undefined && (now() - stableSince) >= until.stableMs) {
+        await readTree();
+        needsEvaluation = true;
+        continue;
+      }
+      if (now() >= deadline) timeout();
+      needsEvaluation = false;
+    }
+  }
+
+  async function waitFor(until, timeoutMs, intervalMs, mode, step) {
+    const preference = step?.waitMode ?? plan.waitMode ?? 'auto';
+    // Auto keeps the measured-fast full-poll path. Event notifications are an
+    // explicit opt-in until a provider shows a latency win for showDiff probes.
+    const events = preference === 'events';
+    if (!events || timeoutMs <= 0) return waitForPoll(until, timeoutMs, intervalMs, mode);
+    return waitForEvents(until, timeoutMs, intervalMs, mode);
   }
 
   function invalidate() {
@@ -480,7 +752,6 @@ export async function engineMain(cua, plan, inspect) {
       || (step.holdMs !== undefined && step.holdMs > 0)
       || (step.modifiers !== undefined && step.modifiers.length > 0);
     const canInvoke = hasPattern(element, 'Invoke');
-    const actionStarted = now();
     let result;
     let via;
     if (step.action !== undefined) {
@@ -491,19 +762,18 @@ export async function engineMain(cua, plan, inspect) {
       if (!hasPattern(element, requiredPattern)) {
         throw err('ACTION_UNSUPPORTED', `Target ${elementSummary(element)} does not advertise ${step.action}`);
       }
-      result = await state.win.performAction(element.id, step.action, step.argument);
+      result = await timedNative('performAction', () => state.win.performAction(element.id, step.action, step.argument));
       via = `performAction(${step.action})`;
     } else if (mode === 'invoke' || (mode === 'auto' && canInvoke && !pointerRequested)) {
       if (!canInvoke) {
         throw err('ACTION_UNSUPPORTED', `Target ${elementSummary(element)} does not advertise Invoke; use mode:"pointer" or another op`);
       }
-      result = await state.win.invoke(element.id);
+      result = await timedNative('invoke', () => state.win.invoke(element.id));
       via = 'invoke';
     } else {
-      result = await state.win.click(element.id, actionOpts(step));
+      result = await timedNative('click', () => state.win.click(element.id, actionOpts(step)));
       via = 'click';
     }
-    state.actionMs += now() - actionStarted;
     dispatchOk(result, via);
     state.actions += 1;
     invalidate();
@@ -551,6 +821,20 @@ export async function engineMain(cua, plan, inspect) {
     return { status: 'mismatch', detail: last };
   }
 
+  async function finishFill(step, detail, via, label) {
+    let advanceNote = '';
+    if (step.advance !== undefined && step.advance !== 'none') {
+      const key = step.advance === 'enter' ? 'Enter' : 'Tab';
+      const modifiers = step.advance === 'shift+tab' ? ['shift'] : [];
+      const pressed = await timedNative('pressKey', () => state.win.pressKey(key, modifiers));
+      dispatchOk(pressed, 'advance pressKey');
+      state.actions += 1;
+      invalidate();
+      advanceNote = ` → advance ${step.advance}`;
+    }
+    return { detail: `${detail}${advanceNote}`, via, element: label };
+  }
+
   async function doFill(step) {
     let element = await locate(step.target, 'fill');
     if (element.disabled) throw err('ELEMENT_DISABLED', `Target ${elementSummary(element)} is disabled; refusing to fill it`);
@@ -571,20 +855,18 @@ export async function engineMain(cua, plan, inspect) {
           throw err('VALUE_UNSUPPORTED', `Target ${label} does not advertise a writable Value pattern; use method:"type" or "paste"`);
         }
       } else {
-        const actionStarted = now();
-        const result = await state.win.setValue(element.id, step.text);
-        state.actionMs += now() - actionStarted;
+        const result = await timedNative('setValue', () => state.win.setValue(element.id, step.text));
         dispatchOk(result, 'setValue');
         state.actions += 1;
         invalidate();
         via = 'setValue';
         if (method === 'set') {
           if (!verify) {
-            return { detail: `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (unverified)`, via, element: label };
+            return await finishFill(step, `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (unverified)`, via, label);
           }
           const checked = await verifyValue(element, step.text, Math.min(600, Math.max(150, defaults.locateTimeoutMs - 500)));
           if (checked.status === 'match') {
-            return { detail: `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (verified)`, via, element: label };
+            return await finishFill(step, `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (verified)`, via, label);
           }
           throw err('FILL_UNVERIFIED', `setValue was dispatched to ${label} but the value could not be verified (${checked.detail ?? checked.status}); set verify:false only for a control that masks or transforms its value if you accept an unverified dispatch`, {
             candidates: outline(state.elements, 8),
@@ -593,7 +875,7 @@ export async function engineMain(cua, plan, inspect) {
         if (verify) {
           const checked = await verifyValue(element, step.text, Math.min(600, Math.max(150, defaults.locateTimeoutMs - 500)));
           if (checked.status === 'match') {
-            return { detail: `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (verified)`, via, element: label };
+            return await finishFill(step, `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (verified)`, via, label);
           }
           if (checked.status === 'gone') {
             throw err('FILL_UNVERIFIED', `setValue was dispatched to ${label} but the field left the tree before its value could be verified; set verify:false only if this control is expected to navigate or transform its value`, {
@@ -605,7 +887,7 @@ export async function engineMain(cua, plan, inspect) {
             : `setValue did not stick (${checked.detail ?? 'value mismatch'})`;
           invalidate();
         } else {
-          return { detail: `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (unverified)`, via, element: label };
+          return await finishFill(step, `setValue ${label} ← ${JSON.stringify(clip(step.text, 70))} (unverified)`, via, label);
         }
       }
     }
@@ -620,22 +902,20 @@ export async function engineMain(cua, plan, inspect) {
     }
 
     if (!focusAlready) {
-      const focusStarted = now();
-      const focusResult = await state.win.click(element.id);
-      state.actionMs += now() - focusStarted;
+      const focusResult = await timedNative('click', () => state.win.click(element.id));
       dispatchOk(focusResult, 'focus click');
       state.actions += 1;
     }
-    await state.win.pressKey('a', ['ctrl']);
+    await timedNative('pressKey', () => state.win.pressKey('a', ['ctrl']));
     let typedVia;
     if (step.text.length === 0) {
-      await state.win.pressKey('Backspace');
+      await timedNative('pressKey', () => state.win.pressKey('Backspace'));
       typedVia = 'clear';
     } else if (method === 'paste' || (method === 'auto' && (step.text.length > 80 || /[\r\n\t]/.test(step.text)))) {
-      await state.win.paste(step.text);
+      await timedNative('paste', () => state.win.paste(step.text));
       typedVia = 'paste';
     } else {
-      await state.win.typeText(step.text);
+      await timedNative('typeText', () => state.win.typeText(step.text));
       typedVia = 'typeText';
     }
     invalidate();
@@ -658,40 +938,64 @@ export async function engineMain(cua, plan, inspect) {
     } else {
       verificationNote = ' (unverified)';
     }
-    return { detail: `${prefix}${routeNote}${typedVia} ${label} ← ${JSON.stringify(clip(step.text, 70))}${verificationNote}`, via, element: label };
+    return await finishFill(step, `${prefix}${routeNote}${typedVia} ${label} ← ${JSON.stringify(clip(step.text, 70))}${verificationNote}`, via, label);
   }
 
   async function doPress(step) {
+    const chords = step.keys !== undefined
+      ? step.keys.map(chord => ({
+          key: chord.key,
+          modifiers: chord.modifiers ?? [],
+          repeat: chord.repeat ?? 1,
+        }))
+      : [{ key: step.key, modifiers: step.modifiers ?? [], repeat: step.repeat ?? 1 }];
+    const totalPresses = chords.reduce((sum, chord) => sum + chord.repeat, 0);
+    const modifierName = modifier => ({
+      ctrl: 'Ctrl', control: 'Ctrl', alt: 'Alt', shift: 'Shift', win: 'Win',
+    }[String(modifier).toLowerCase()] ?? String(modifier));
+    const chordText = chord => {
+      const prefix = chord.modifiers.length > 0 ? `${chord.modifiers.map(modifierName).join('+')}+` : '';
+      return `${prefix}${typeof chord.key === 'string' && chord.key.length === 1 ? chord.key.toUpperCase() : chord.key}${chord.repeat > 1 ? ` ×${chord.repeat}` : ''}`;
+    };
+    const macroLabel = chords.map(chordText).join(', ');
+    let focusNote = '';
+    let focusPrefix = '';
+    let alreadyFocused = false;
+
     if (step.target !== undefined) {
       const element = await locate(step.target, 'focus');
       if (element.disabled) throw err('ELEMENT_DISABLED', `Focus target ${elementSummary(element)} is disabled`);
-      const alreadyFocused = element.focused === true;
+      alreadyFocused = element.focused === true;
       if (!alreadyFocused) {
-        const focusStarted = now();
-        const clicked = await state.win.click(element.id);
-        state.actionMs += now() - focusStarted;
+        const clicked = await timedNative('click', () => state.win.click(element.id));
         dispatchOk(clicked, 'focus click');
         state.actions += 1;
         invalidate();
       }
-      const keyStarted = now();
-      const pressed = await state.win.pressKey(step.key, step.modifiers ?? []);
-      state.actionMs += now() - keyStarted;
-      dispatchOk(pressed, 'pressKey');
-      state.actions += 1;
-      invalidate();
+      focusNote = `${alreadyFocused ? 'already focused' : 'focus'} ${elementSummary(element)}, `;
+      focusPrefix = alreadyFocused ? 'focused+' : 'focus+';
+    }
+
+    for (const chord of chords) {
+      for (let index = 0; index < chord.repeat; index++) {
+        const pressed = await timedNative('pressKey', () => state.win.pressKey(chord.key, chord.modifiers));
+        dispatchOk(pressed, chordText(chord));
+        state.actions += 1;
+      }
+    }
+    invalidate();
+    if (totalPresses === 1) {
+      const only = chords[0];
+      const oldStyle = `pressKey ${JSON.stringify(only.key)}${only.modifiers.length ? ` + [${only.modifiers.join(', ')}]` : ''}`;
       return {
-        detail: `${alreadyFocused ? 'already focused' : 'focus'} ${elementSummary(element)}, pressKey ${JSON.stringify(step.key)}${step.modifiers?.length ? ` + [${step.modifiers.join(', ')}]` : ''}`,
-        via: alreadyFocused ? 'focused+pressKey' : 'focus+pressKey',
+        detail: `${focusNote}${oldStyle}`,
+        via: `${focusPrefix}pressKey`,
       };
     }
-    const keyStarted = now();
-    const pressed = await state.win.pressKey(step.key, step.modifiers ?? []);
-    state.actionMs += now() - keyStarted;
-    dispatchOk(pressed, 'pressKey');
-    state.actions += 1;
-    invalidate();
-    return { detail: `pressKey ${JSON.stringify(step.key)}${step.modifiers?.length ? ` + [${step.modifiers.join(', ')}]` : ''}`, via: 'pressKey' };
+    return {
+      detail: `${focusNote}keyboard macro [${macroLabel}]`,
+      via: `${focusPrefix}keyboard-macro`,
+    };
   }
 
   async function doScroll(step) {
@@ -701,9 +1005,7 @@ export async function engineMain(cua, plan, inspect) {
       : step.direction === 'down' ? { x: 0, y: -lines }
         : step.direction === 'left' ? { x: lines, y: 0 }
           : { x: -lines, y: 0 };
-    const actionStarted = now();
-    const result = await state.win.scroll({ x: 500, y: 500, relative: true, deltaLinesX: delta.x, deltaLinesY: delta.y });
-    state.actionMs += now() - actionStarted;
+    const result = await timedNative('scroll', () => state.win.scroll({ x: 500, y: 500, relative: true, deltaLinesX: delta.x, deltaLinesY: delta.y }));
     dispatchOk(result, 'scroll');
     state.actions += 1;
     invalidate();
@@ -712,8 +1014,9 @@ export async function engineMain(cua, plan, inspect) {
 
   async function doScreenshot(step) {
     const shotStarted = now();
-    const image = await state.win.getScreenshot();
-    state.screenshotMs += now() - shotStarted;
+    const image = await timedNative('screenshot', () => state.win.getScreenshot());
+    const shotElapsed = now() - shotStarted;
+    state.screenshotMs += shotElapsed;
     state.screenshots += 1;
     if (step.show !== false) images.push(image);
     const width = image && typeof image.width === 'number' ? image.width : '?';
@@ -730,7 +1033,6 @@ export async function engineMain(cua, plan, inspect) {
         maxDepth: step.maxDepth ?? defaults.maxDepth,
       },
     });
-    state.readMs += 0; // readTree already accumulated the native time; retain this block for symmetry.
     const elapsed = now() - readStarted;
     if (step.show === true) {
       let lines;
@@ -780,13 +1082,15 @@ export async function engineMain(cua, plan, inspect) {
       case 'observe': return doObserve(step);
       case 'wait': {
         const timeoutMs = step.timeoutMs ?? 4000;
-        const result = await waitFor(step.until, timeoutMs, step.intervalMs, 'wait');
-        return { detail: `satisfied: ${result.summary}`, via: 'wait' };
+        const result = await waitFor(step.until, timeoutMs, step.intervalMs, 'wait', step);
+        const watchNote = result.waitMode === 'events' ? ` (event-driven, ${result.diffProbes} diff probe(s))` : '';
+        return { detail: `satisfied: ${result.summary}${watchNote}`, via: 'wait' };
       }
       case 'expect': {
         const timeoutMs = step.timeoutMs ?? 0;
-        const result = await waitFor(step.until, timeoutMs, step.intervalMs, 'expect');
-        return { detail: `confirmed: ${result.summary}`, via: 'expect' };
+        const result = await waitFor(step.until, timeoutMs, step.intervalMs, 'expect', step);
+        const watchNote = result.waitMode === 'events' ? ` (event-driven, ${result.diffProbes} diff probe(s))` : '';
+        return { detail: `confirmed: ${result.summary}${watchNote}`, via: 'expect' };
       }
       default:
         throw err('UNKNOWN_OP', `Unsupported step op ${JSON.stringify(step.op)}`);
@@ -850,41 +1154,29 @@ export async function engineMain(cua, plan, inspect) {
     state.window = { id: String(chosen.windowId), title: chosen.title ?? '', bounds: chosen.bounds ?? null };
     state.win = await app.getWindow(chosen.windowId);
     payload.window = { id: state.window.id, title: state.window.title };
-    const appMs = now() - appStarted;
+    state.appSelectMs = now() - appStarted;
     for (let index = 0; index < plan.steps.length; index++) {
       const step = plan.steps[index];
       currentStep = step;
       state.stepNo = index + 1;
       checkBudget();
-      const stepStarted = now();
+      const mark = timingMark();
       const info = await runStep(step);
-      const ms = now() - stepStarted;
+      const delta = timingDelta(mark);
       payload.steps.push({
         n: index + 1,
         op: step.op,
         ...(step.name === undefined ? {} : { name: step.name }),
-        ms,
+        ms: delta.ms,
+        timing: delta,
         ...info,
       });
     }
     currentStep = undefined;
     payload.ok = true;
     payload.observation = state.lastObservation;
-    payload.stats = {
-      steps: plan.steps.length,
-      actions: state.actions,
-      reads: state.reads,
-      waits: state.waits,
-      screenshots: state.screenshots,
-      appSelectMs: appMs,
-    };
-    payload.timing = {
-      totalMs: now() - started,
-      readMs: state.readMs,
-      actionMs: state.actionMs,
-      waitMs: state.waitMs,
-      screenshotMs: state.screenshotMs,
-    };
+    payload.stats = makeStats();
+    payload.timing = makeTiming(started);
   } catch (error) {
     payload.ok = false;
     const extra = error?.ddExtra ?? {};
@@ -902,20 +1194,8 @@ export async function engineMain(cua, plan, inspect) {
       payload.error.candidates = outline(state.elements, 8);
     }
     payload.observation = state.lastObservation;
-    payload.stats = {
-      steps: payload.steps.length,
-      actions: state.actions,
-      reads: state.reads,
-      waits: state.waits,
-      screenshots: state.screenshots,
-    };
-    payload.timing = {
-      totalMs: now() - started,
-      readMs: state.readMs,
-      actionMs: state.actionMs,
-      waitMs: state.waitMs,
-      screenshotMs: state.screenshotMs,
-    };
+    payload.stats = makeStats();
+    payload.timing = makeTiming(started);
   }
   return { payload, images };
 }

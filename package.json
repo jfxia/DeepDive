@@ -1,7 +1,7 @@
 {
   "name": "dsh-deepdive",
-  "version": "1.0.0",
-  "description": "DeepDive: run a multi-step computer-use workflow inside one DeepSeek Harness tool call with accessibility-first actions, adaptive waits, and concise evidence.",
+  "version": "1.1.0",
+  "description": "DeepDive: run a multi-step computer-use workflow inside one DeepSeek Harness tool call with accessibility-first actions, keyboard macros, adaptive waits, fine-grained timing, and concise evidence.",
   "type": "module",
   "main": "index.js",
   "exports": {

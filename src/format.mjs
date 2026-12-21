@@ -16,7 +16,18 @@ function windowLine(window) {
 
 function stepLine(step) {
   const label = step.name ? ` [${clip(oneLine(step.name), 60)}]` : '';
-  return `${step.n}. ${step.op}${label}: ${clip(oneLine(step.detail ?? step.via ?? ''), 280)} (${step.ms ?? 0} ms)`;
+  const timing = step.timing;
+  let breakdown = `${step.ms ?? 0} ms`;
+  if (timing !== null && typeof timing === 'object') {
+    const parts = [`${step.ms ?? 0} ms`];
+    if ((timing.fullReadMs ?? 0) > 0 || (timing.fullReads ?? 0) > 0) parts.push(`read ${timing.fullReadMs ?? 0}ms/${timing.fullReads ?? 0}`);
+    if ((timing.diffReadMs ?? 0) > 0 || (timing.diffReads ?? 0) > 0) parts.push(`diff ${timing.diffReadMs ?? 0}ms/${timing.diffReads ?? 0}`);
+    if ((timing.actionMs ?? 0) > 0) parts.push(`act ${timing.actionMs}ms`);
+    if ((timing.waitMs ?? 0) > 0) parts.push(`wait ${timing.waitMs}ms`);
+    if ((timing.screenshotMs ?? 0) > 0) parts.push(`shot ${timing.screenshotMs}ms`);
+    breakdown = parts.join(' · ');
+  }
+  return `${step.n}. ${step.op}${label}: ${clip(oneLine(step.detail ?? step.via ?? ''), 260)} (${breakdown})`;
 }
 
 function observationBlock(observation) {
@@ -33,16 +44,28 @@ function observationBlock(observation) {
 function timingLine(timing, stats) {
   const timingParts = [
     `total ${timing.totalMs ?? 0} ms`,
-    `AX reads ${timing.readMs ?? 0} ms`,
-    `actions ${timing.actionMs ?? 0} ms`,
-    `wait gaps ${timing.waitMs ?? 0} ms`,
   ];
+  if ((timing.appSelectMs ?? 0) > 0) timingParts.push(`app select ${timing.appSelectMs} ms`);
+  timingParts.push(`full AX ${timing.readMs ?? 0} ms (${stats.fullReads ?? stats.reads ?? 0}×)`);
+  if ((timing.diffReadMs ?? 0) > 0 || (stats.diffReads ?? 0) > 0) {
+    timingParts.push(`diff probes ${timing.diffReadMs ?? 0} ms (${stats.diffReads ?? 0}×)`);
+  }
+  const kinds = timing.actionsByKind !== null && typeof timing.actionsByKind === 'object'
+    ? Object.entries(timing.actionsByKind).sort((left, right) => (right[1]?.ms ?? 0) - (left[1]?.ms ?? 0))
+    : [];
+  const kindText = kinds.length > 0
+    ? ` [${kinds.map(([kind, bucket]) => `${kind} ${bucket.count}×/${bucket.ms}ms`).join(', ')}]`
+    : '';
+  timingParts.push(`actions ${timing.actionMs ?? 0} ms${kindText}`);
+  if ((timing.waitMs ?? 0) > 0) timingParts.push(`wait gaps ${timing.waitMs} ms`);
   if ((timing.screenshotMs ?? 0) > 0) timingParts.push(`screenshots ${timing.screenshotMs} ms`);
   const statsParts = [
     `${stats.steps ?? 0} step(s) in one call`,
     `${stats.actions ?? 0} action(s)`,
-    `${stats.reads ?? 0} read(s)`,
+    `${stats.fullReads ?? stats.reads ?? 0} full read(s)`,
   ];
+  if ((stats.diffReads ?? 0) > 0) statsParts.push(`${stats.diffReads} diff probe(s)`);
+  if ((stats.eventWaits ?? 0) > 0) statsParts.push(`${stats.eventWaits} event-driven wait(s)`);
   if ((stats.waits ?? 0) > 0) statsParts.push(`${stats.waits} wait check(s)`);
   if ((stats.screenshots ?? 0) > 0) statsParts.push(`${stats.screenshots} screenshot(s)`);
   return `Timing: ${timingParts.join(' · ')}. Work: ${statsParts.join(' · ')}.`;
