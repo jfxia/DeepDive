@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepDive Fixture</title>
+  <style>
+    body { font: 18px/1.5 "Segoe UI", sans-serif; margin: 40px; max-width: 760px; color: #17212b; }
+    h1 { font-size: 30px; margin: 0 0 8px; }
+    p { margin: 0 0 22px; color: #4d5d6c; }
+    .row { margin: 16px 0; }
+    label { display: block; font-weight: 600; margin-bottom: 5px; }
+    input[type="text"] { box-sizing: border-box; width: 420px; padding: 9px 11px; font: inherit; }
+    button { font: inherit; padding: 8px 16px; margin-right: 8px; }
+    #status { margin-top: 22px; padding: 12px 14px; background: #edf4fb; border-radius: 8px; }
+    #count { font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>DeepDive Fixture</h1>
+  <p>A local, self-contained page for exercising desktop automation.</p>
+
+  <div class="row">
+    <label for="name">Name</label>
+    <input id="name" type="text" autocomplete="off" placeholder="Enter a name">
+  </div>
+
+  <div class="row">
+    <button id="increment" type="button">Increment</button>
+    <button id="delayed" type="button">Delayed status</button>
+    <span id="count" aria-live="polite">Count: 0</span>
+  </div>
+
+  <div class="row">
+    <label for="notes">Notes</label>
+    <input id="notes" type="text" autocomplete="off" placeholder="Write a short note">
+  </div>
+
+  <div class="row">
+    <button id="save" type="button">Save</button>
+    <button id="reset" type="button">Reset</button>
+  </div>
+
+  <div id="status" role="status">Status: Idle</div>
+
+  <script>
+    const state = { count: 0, saved: null };
+    const count = document.querySelector('#count');
+    const status = document.querySelector('#status');
+    const name = document.querySelector('#name');
+    const notes = document.querySelector('#notes');
+    document.querySelector('#increment').addEventListener('click', () => {
+      state.count += 1;
+      count.textContent = `Count: ${state.count}`;
+      status.textContent = `Status: Incremented to ${state.count}`;
+    });
+    document.querySelector('#delayed').addEventListener('click', () => {
+      status.textContent = 'Status: Working';
+      setTimeout(() => { status.textContent = 'Status: Ready after delay'; }, 450);
+    });
+    document.querySelector('#save').addEventListener('click', () => {
+      state.saved = { name: name.value, notes: notes.value };
+      status.textContent = `Status: Saved ${state.saved.name || '(anonymous)'} (${state.saved.notes.length} note chars)`;
+    });
+    document.querySelector('#reset').addEventListener('click', () => {
+      state.count = 0;
+      state.saved = null;
+      name.value = '';
+      notes.value = '';
+      count.textContent = 'Count: 0';
+      status.textContent = 'Status: Idle';
+    });
+  </script>
+</body>
+</html>

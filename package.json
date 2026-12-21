@@ -1,0 +1,62 @@
+{
+  "name": "dsh-deepdive",
+  "version": "1.0.0",
+  "description": "DeepDive: run a multi-step computer-use workflow inside one DeepSeek Harness tool call with accessibility-first actions, adaptive waits, and concise evidence.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "assets/market-icon.png",
+    "README.md",
+    "LICENSE",
+    "marketplace",
+    "scripts",
+    "test"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
+  "scripts": {
+    "test": "node test/deepdive.test.mjs",
+    "check": "node scripts/check-package.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "computer-use",
+    "cua",
+    "automation"
+  ],
+  "author": {
+    "name": "Jingfeng Xia",
+    "url": "https://github.com/jfxia"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jfxia/DeepDive.git"
+  },
+  "homepage": "https://github.com/jfxia/DeepDive#readme",
+  "bugs": {
+    "url": "https://github.com/jfxia/DeepDive/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

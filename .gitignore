@@ -1,0 +1,7 @@
+node_modules/
+.edge-headless/
+.npm-cache/
+.publish-private/
+release/
+*.tgz
+*.log

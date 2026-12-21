@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DeepDive artwork check</title>
+<style>
+  body { margin: 24px; font: 14px/1.4 "Segoe UI", sans-serif; background: #eceff3; color: #182330; }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; }
+  .panel { padding: 20px; border-radius: 18px; }
+  .light { background: #ffffff; border: 1px solid #d5dce4; }
+  .dark { background: #161b22; border: 1px solid #354150; }
+  .tiles { display: flex; gap: 18px; align-items: center; }
+  .tile { width: 56px; height: 56px; border-radius: 14px; display: grid; place-items: center; }
+  .light .tile { background: #f3f5f8; }
+  .dark .tile { background: #222a34; }
+  h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  .dark h2 { color: #b8c4d0; }
+  .spacer { height: 24px; }
+</style>
+<div class="row">
+  <div class="panel light">
+    <h2>Light panel · icon at 36, 28 and 110 px</h2>
+    <div class="tiles">
+      <div class="tile"><img src="../../icon.svg" width="36" height="36" alt="DeepDive icon"></div>
+      <div class="tile"><img src="../../icon.svg" width="28" height="28" alt="DeepDive icon"></div>
+      <img src="../../icon.svg" width="110" height="110" alt="DeepDive icon enlarged">
+    </div>
+    <div class="spacer"></div>
+    <img src="../../docs/preview.svg" width="640" height="300" alt="DeepDive feature preview">
+  </div>
+  <div class="panel dark">
+    <h2>Dark panel · icon at 36, 28 and 110 px</h2>
+    <div class="tiles">
+      <div class="tile"><img src="../../icon.svg" width="36" height="36" alt="DeepDive icon"></div>
+      <div class="tile"><img src="../../icon.svg" width="28" height="28" alt="DeepDive icon"></div>
+      <img src="../../icon.svg" width="110" height="110" alt="DeepDive icon enlarged">
+    </div>
+    <div class="spacer"></div>
+    <img src="../../docs/preview.svg" width="640" height="300" alt="DeepDive feature preview">
+  </div>
+</div>

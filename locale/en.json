@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DeepDive",
+    "description": "Runs a complete multi-step computer-use workflow inside one tool call. The agent calls deepdive_run with one app window and a sequential plan of click, fill, press, wait, expect, observe, scroll, and screenshot steps. DeepDive uses fresh accessibility snapshots, prefers UI Automation invoke and setValue over pointer or keyboard input, verifies filled values unless verification is disabled, retries locators while the UI settles, and returns compact evidence. Use it for predictable multi-step work such as forms, navigation, and verification; use cua_run_code directly for branching, loops, drag, coordinate work, unsupported actions, or passwords and other secrets. Do not use fill for passwords or secrets: supplied text is echoed (clipped) in step summaries and remains in the session log. It adds the deepdive_run tool to model requests, requires an enabled Computer Use provider with a direct cua_run_code tool, and keeps the existing CUA app-consent, system-input, and sandbox rules. Workflow actions and attached screenshots remain in the session log; the plugin sends no data anywhere on its own. Disabling DeepDive removes its tool without changing application grants.",
+    "detail": "docs/DETAIL.md"
+  }
+}

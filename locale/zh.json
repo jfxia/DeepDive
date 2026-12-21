@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DeepDive",
+    "description": "在一次工具调用内执行完整的多步电脑操作流程。智能体向 deepdive_run 提供一个应用窗口和按顺序排列的 click、fill、press、wait、expect、observe、scroll、screenshot 步骤；DeepDive 会读取最新的无障碍快照，优先用 UI Automation 的 invoke 和 setValue 代替指针或键盘输入，默认核验填写结果，在界面切换期间自动重试定位，并返回精简的证据。适合表单填写、界面导航和结果核验等可预测的多步任务；如需分支、循环、拖动、坐标操作、尚未支持的动作，或需要输入密码等敏感信息，仍应直接使用 cua_run_code。不要用 fill 填写密码、验证码或其他秘密：传入的文本会经截断后回显在步骤摘要中，并保留在会话日志里。插件会向模型请求加入 deepdive_run 工具，需要已启用的电脑操作提供商和可直接调用的 cua_run_code，并继续遵守 CUA 原有的应用授权、系统输入审批和沙箱规则。操作步骤及附带的截图保留在会话日志中，插件自身不会向外发送数据。禁用 DeepDive 只会移除该工具，不会修改应用授权。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}
