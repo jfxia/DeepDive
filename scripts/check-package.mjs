@@ -106,6 +106,8 @@ assert.ok(read('src/bridge.mjs').includes("request.headers['x-deepdive-bridge']"
 
 assert.ok(read('README.md').includes('docs/BENCHMARK.md'));
 assert.ok(read('README.md').includes('https://github.com/jfxia/DeepDive'));
+assert.ok(read('README.zh.md').includes('docs/BENCHMARK.md'));
+assert.ok(read('README.zh.md').includes('https://github.com/jfxia/DeepDive'));
 assert.ok(read('docs/BENCHMARK.md').length > 200);
 assert.ok(bytes('README.md') < 100 * 1024);
 assert.match(read('src/schema.mjs'), /Never put passwords/);
@@ -118,7 +120,7 @@ assert.match(read('src/schema.mjs'), /Windows OCR/);
 assert.match(read('src/pilot-schema.mjs'), /deepdive_pilot/);
 assert.match(read('docs/BENCHMARK.md'), /34 mock-based tests/);
 assert.match(read('docs/BENCHMARK.md'), /DeepDive 1\.2\.0 P1 measurements/);
-assert.ok(read('README.md').includes('releases/download/v1.2.0/dsh-deepdive-1.2.0.tgz'));
+assert.ok(read('README.md').includes('https://github.com/jfxia/DeepDive/releases'));
 
 console.log(`DeepDive package OK: ${manifest.name}@${manifest.version}`);
 console.log(`Locales: en, zh; icon ${bytes('icon.svg')} B; preview ${bytes('docs/preview.svg')} B; runtime modules 10.`);

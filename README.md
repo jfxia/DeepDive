@@ -1,27 +1,26 @@
 # DeepDive
 
+English | [简体中文](README.zh.md)
+
 DeepDive is a DeepSeek Harness host plugin for computer-use work inside **one** tool call. It adds two tools: `deepdive_run` executes a predictable declarative workflow, while `deepdive_pilot` runs a bounded closed-loop goal with internal DSH model decisions. Both keep observation, targeting, input, waiting, retrying, and evidence collection on the Host side.
 
-> Public source: <https://github.com/jfxia/DeepDive> · Package `dsh-deepdive` v1.2.0 · Live end-to-end verification against local Chromium fixtures. Requires DSH `^0.3.0-rc.4`, an enabled Computer Use provider, and a session whose tool root exposes `cua_run_code` directly.
+> Public source: <https://github.com/jfxia/DeepDive> · Package `dsh-deepdive` · Verified end to end against local Chromium fixtures. Requires DSH `^0.3.0-rc.4`, an enabled Computer Use provider, and a session whose tool root exposes `cua_run_code` directly.
 
-## Where the speedup comes from
+## Why it is efficient
 
 - **Fewer model round trips for the whole chain.** When an agent would otherwise issue a `cua_run_code` call per step, a dozen click/fill/check steps become one `deepdive_run` call. This is the largest structural saving, though its wall-clock value depends on model latency. A hand-written program that already batches every step does not pay those extra turns; against that conservative baseline, DeepDive was within 1.6% in the fixture benchmark and was faster against click-and-type filling.
-- **Bounded closed-loop pilot.** When the path is uncertain, `deepdive_pilot` accepts a concrete goal plus strict `maxSteps` / `maxModelCalls` / `timeoutMs` budgets. Inside one outer tool call the Host observes, asks the configured DSH model for the next 1–6 steps, validates them through the same runner, executes them, and repeats until done or blocked. Internal model calls are real, usage-counted calls (the result reports model usage and the decision trail); pilot is a convenience and adaptability feature, not a way to get model thinking for free.
-- **Visual fallback for missing click targets.** After an accessibility locator times out for a `click`, Windows builds can capture a screenshot, run the installed Windows OCR engine through a local helper, match visible words/phrases (with small OCR typo tolerance), and click the matched rectangle. `vision:"off"` disables it. OCR is slower than an accessible hit (about 3.1 s for the OCR phase in the live sample), so it is a last resort, not the default route.
-- **Named multi-window targets.** A plan can declare `windows: {name: {app?, window?}}` and set `window:"name"` on any step. The runner swaps the active window, prompt-free, between steps and keeps each target's accessibility tree/cache and event-listener state separate. Steps without `window` use the primary app/window.
-- **UIA first.** `click` uses UI Automation `Invoke` when the control exposes it. `fill` tries `setValue` before clicking and typing, avoiding the Windows system-input quiet gap on ordinary text fields. Pointer and keyboard input remain available as explicit routes and fallbacks.
-- **No wasted reads.** A fresh snapshot is reused by the next locator or wait that follows, and only mutating actions invalidate it. Locators poll for UI transitions instead of requiring fixed sleeps.
+- **Accessibility first.** `click` uses UI Automation `Invoke` when the control exposes it. `fill` tries `setValue` before clicking and typing, avoiding the Windows system-input quiet gap on ordinary text fields. Pointer and keyboard input remain available as explicit routes and fallbacks.
+- **No wasted reads.** A fresh snapshot is reused by the next locator or wait, and only mutating actions invalidate it. Locators poll for UI transitions instead of using fixed sleeps.
 - **Adaptive waits.** Wait and locator polling start at 60 ms and back off to 160 ms (configurable), so fast transitions finish quickly and slow ones keep waiting until their deadline.
-- **Event-driven wait option.** `waitMode: "events"` uses UI Automation `showDiff` change notifications for long waits, confirms changes with one complete snapshot, and falls back to bounded polling when a provider ignores or truncates diffs. `auto` keeps full polling by default because native `showDiff` probes were not faster than full reads in the tested Windows provider; event mode is an explicit opt-in, not a claimed silver bullet.
-- **Bounded keyboard macros.** `fill.advance` can send Tab/Shift+Tab/Enter after a verified fill, and `press.keys` runs up to 20 ordered key chords (30 presses with repeats) after one optional focus step. These save steps and make the already-focused input route usable without extra model turns.
-- **Fine-grained timing.** Every result reports per-step read/diff/action/wait/screenshot durations and counts, plus aggregate full-accessibility time, diff-probe time, window-selection time, and a breakdown by native action kind (invoke, setValue, pressKey, click, typeText, paste, scroll, screenshot, performAction).
-- **Smaller model context.** Results are a compact step ledger plus optional bounded observation lines or screenshots, not raw program output.
-- **Useful failures.** A failed step reports its index, operation, code, completed steps, visible control candidates, and timing. It never replays uncertain input automatically.
+- **Event-driven waits when requested.** `waitMode: "events"` consumes UI Automation `showDiff` change hints for long waits, confirms each change with one complete snapshot, and falls back to bounded polling if the provider ignores or truncates diffs.
+- **Bounded keyboard macros.** `fill.advance` can send Tab/Shift+Tab/Enter after a verified fill, and `press.keys` runs up to 20 ordered key chords after one optional focus step.
+- **Compact, useful results.** Every result is a step ledger plus optional bounded observation lines or screenshots, with per-step and aggregate timings. A failed step reports its index, operation, code, completed steps, visible candidates, and timing; uncertain input is never replayed automatically.
 
-See [BENCHMARK.md](docs/BENCHMARK.md) for this build's live fixture timings.
+See [BENCHMARK.md](docs/BENCHMARK.md) for the measured fixture runs.
 
-## Usage
+## Quick start
+
+### Declarative workflows with `deepdive_run`
 
 Call `deepdive_run` with:
 
@@ -51,11 +50,61 @@ Example against the local test fixture:
 }
 ```
 
-The model normally writes this call itself from a plain-language task. DeepDive is model-facing: there is no separate page or button to open. After installation, ask for a multi-step UI task and mention DeepDive if the agent does not choose it.
+The model normally writes this call from a plain-language task. DeepDive is model-facing: there is no separate page or button to open. After installation, ask for a multi-step UI task and mention DeepDive if the agent does not choose it.
 
-## P1: pilot, vision fallback, and named windows (v1.2)
+### Step reference
 
-### `deepdive_pilot`
+All operations run sequentially. Every step may include `window:"<name>"` (default `main`); operations without it use the primary app/window.
+
+| `op` | Fields | Behavior |
+|---|---|---|
+| `observe` | `show?`, `include?` (regex), `maxElements?`, `maxDepth?`, `details?`, `limit?` (1–150) | Fresh accessibility read. `show: true` returns bounded lines from the snapshot; `include` filters them; `limit` raises the returned-line cap for dense views and pilot observations. Without `show`, it only refreshes the cache/count. |
+| `click` | `target`, `mode?` (`auto`/`invoke`/`pointer`), `action?`, `argument?`, `button?`, `count?`, `modifiers?`, `holdMs?`, `useSystemInput?` | `auto` invokes controls that expose `Invoke`; otherwise pointer-clicks the element in the background. Neutral defaults (`button:"left"`, `count:1`, `holdMs:0`, `useSystemInput:false`) still allow `Invoke`. `action` runs an exact UIA action such as `Toggle.Toggle` or `ExpandCollapse.Expand`. With `vision:"auto"`, a missing text/name target may fall back to OCR pointer coordinates after normal polling. |
+| `fill` | `target`, `text`, `method?` (`auto`/`set`/`type`/`paste`), `verify?`, `advance?` (`none`/`tab`/`enter`/`shift+tab`) | `auto` tries `setValue` on writable controls, checks the value, and falls back to focus, Ctrl+A, and typing/pasting if it did not stick. `advance` sends the chosen key only after a successful fill/verification. Unless `verify:false`, an unconfirmable fill fails with `FILL_UNVERIFIED`; an explicit unverified fill is labeled `(unverified)`. |
+| `press` | `key?`, `modifiers?`, `repeat?` (1–20), `keys?` (`[{key, modifiers?, repeat?}]`), `target?` | Sends one chord or a bounded keyboard macro in order. `keys` accepts up to 20 chords and 30 presses after expansion. With `target`, focuses that control once (pointer-click only if not already focused), then runs the macro. |
+| `wait` | `until`, `timeoutMs?` (default 4000), `intervalMs?`, `waitMode?` (`auto`/`poll`/`events`) | Reads until every condition in `until` holds. `auto`/`poll` use full snapshots with adaptive 60→160 ms backoff; `events` uses `showDiff` change hints and confirms each change with a full read. |
+| `expect` | `until`, `timeoutMs?` (default 0), `intervalMs?`, `waitMode?` | The same check as `wait`, treated as an assertion. A quick one-shot `expect` costs one read; pass `timeoutMs` to allow a transition. `waitMode` is accepted for multi-read expectations. |
+| `scroll` | `direction` (`up`/`down`/`left`/`right`), `lines?` | Wheel-scrolls at the window center (relative coordinates 500,500). |
+| `screenshot` | `show?` (default true) | Captures via CUA. The image is attached to the tool result unless `show: false`. |
+
+`wait`/`expect` conditions are ANDed: `text` (literal), `regex`, `absent` (negates `text`/`regex`), `target`, `targetGone`, and `stableMs` (tree text unchanged for that duration).
+
+### Waits and timing
+
+With `waitMode: "auto"` or `"poll"`, wait and locator polling use full accessibility snapshots with adaptive backoff. With `waitMode: "events"`, the engine arms `showDiff`, treats notifications as change hints, fetches one full snapshot for the decision, and confirms `stableMs` with a full read. If a provider keeps returning full trees for diff probes, the engine falls back to bounded polling for the remaining timeout. The tested Windows provider's `showDiff` probes were not faster than full reads, so `auto` stays on polling; event mode is an explicit opt-in. Measurements are recorded in [BENCHMARK.md](docs/BENCHMARK.md).
+
+Each step line ends with a compact breakdown such as `(848 ms · read 370ms/2 · diff 474ms/3 · act 0ms · wait 3ms)` where `read`/`diff` are milliseconds/full-read-count and milliseconds/diff-probe-count. The aggregate `Timing:` line also shows app-selection time and native calls by kind, for example `actions 2245 ms [invoke 2×/965ms, setValue 2×/1080ms, pressKey 1×/130ms]`.
+
+### Keyboard macros
+
+```json
+{
+  "op": "press",
+  "keys": [
+    { "key": "Tab" },
+    { "key": "Tab" },
+    { "key": "Enter", "repeat": 2 },
+    { "key": "a", "modifiers": ["ctrl"] }
+  ]
+}
+```
+
+`fill` can also carry the next navigation key: `{ "op": "fill", "target": { "automationId": "name" }, "text": "Ada Lovelace", "advance": "tab" }`. Tab order depends on the application; when the next control is not known to follow the field, keep an explicit `press` or locator instead of assuming `advance` reaches it.
+
+### Locators
+
+A `target` is either a shorthand string or an object:
+
+```json
+{ "role": "Button", "name": "Save", "match": "exact", "nth": 0 }
+```
+
+- The string shorthand matches case-insensitively across accessible name, value, and help text.
+- Object fields: `text` (name/value/help text), `name`, `role`, `automationId`, `value`, `helpText`; optional `action` requires a UIA pattern; `match` is `contains` (default), `exact`, or `regex`; `caseSensitive` defaults to false; `nth` is the 0-based pick after ranking.
+- Matching is ranked: exact match beats prefix, which beats substring. For `fill`, writable Value controls get a preference so a label and its input do not tie. For `click`, controls with Invoke/Toggle/SelectionItem get a preference.
+- Equal top-ranked matches produce `LOCATOR_AMBIGUOUS` immediately with candidate summaries. Add a role, automationId, or `nth`; DeepDive does not guess between two identical buttons.
+
+## Goal-driven runs with `deepdive_pilot`
 
 Use `deepdive_pilot` when the goal is concrete but the exact UI path is uncertain. The outer model sends one goal; the Host runs an internal closed loop inside that single tool call:
 
@@ -79,17 +128,17 @@ Use `deepdive_pilot` when the goal is concrete but the exact UI path is uncertai
 
 - Budgets: `maxSteps` 1–40/default 16; `maxModelCalls` 1–20/default 8; `timeoutMs` 1000–600000/default 120000. Every decision call counts; the final call is instructed to return a done decision, and an action-only final reply is refused rather than silently exceeding the call budget.
 - `done:true, success:false` marks the goal blocked. Budget exhaustion, invalid decisions, and failed actions are reported with completed steps, decision history, the last observation (bounded), and model/timing info. Failed input is never replayed automatically.
-- Pilot uses the same step vocabulary and locators, keyboard macros, waits, and OCR click fallback as `deepdive_run`; it can also use named targets in actions. Its automatic observations are of the primary window only.
-- The configured model route's usage is reported (`Model usage: input … · cache read … · output … · total …`). Internal pilot calls consume tokens/credits and are visible in the session's tool activity; this is not a free local heuristic.
-- The live 1.2 fixture run with two internal calls produced: `DeepDive Pilot completed: 5693 ms wall (pilot engine 5658 ms); 3 step(s) and 2 internal model call(s) inside one tool call.` It clicked increment twice, confirmed `Count: 2`, and reported `Model usage: input 2806 · cache read 512 · output 342 · total 3660`.
+- Pilot uses the same step vocabulary and locators, keyboard macros, waits, and OCR click fallback as `deepdive_run`; it can also use named targets in actions. Its automatic observations cover the primary window only.
+- The configured model route's usage is reported (`Model usage: input … · cache read … · output … · total …`). Internal pilot calls are real, usage-counted calls visible in session activity; pilot is an adaptability feature, not a way to get model thinking for free.
+- A live fixture run with two internal calls produced: `DeepDive Pilot completed: 5693 ms wall (pilot engine 5658 ms); 3 step(s) and 2 internal model call(s) inside one tool call.` It clicked increment twice, confirmed `Count: 2`, and reported `Model usage: input 2806 · cache read 512 · output 342 · total 3660`.
 
-### Vision fallback
+## Visual fallback for click targets
 
-`vision:"auto"` (default) applies only to **click** locators that fail normal accessibility polling and have a `name`/`text` (or shorthand string). The runner captures the active window, sends the screenshot path over the per-call loopback bridge, and asks the Host to run Windows' installed OCR engine (`Windows.Media.Ocr`, current user-profile language; this machine has Simplified Chinese installed, which also recognized the English fixture labels). Matches are ranked by text score; a single best word/phrase rectangle is clicked by its center. Equal top matches fail with `LOCATOR_AMBIGUOUS` and OCR candidates; `nth` selects among ordered OCR matches. OCR typos up to edit distance 1–2 depending on length are tolerated.
+`vision:"auto"` (the default) applies only to **click** locators that fail normal accessibility polling and have a `name`/`text` (or shorthand string). The runner captures the active window, sends the screenshot path over the per-call loopback bridge, and asks the Host to run Windows' installed OCR engine (`Windows.Media.Ocr`, current user-profile language; the test machine's Simplified Chinese installation also recognized the English fixture labels). Matches are ranked by text score; a single best word/phrase rectangle is clicked by its center. Equal top matches fail with `LOCATOR_AMBIGUOUS` and OCR candidates; `nth` selects among ordered OCR matches. OCR typos up to edit distance 1–2 depending on length are tolerated.
 
-This is best-effort visual fallback: it cannot invoke UIA actions, does not verify `fill` values, and cannot target controls with only an `automationId`/role and no visible text. `vision:"off"` removes screenshot/OCR work entirely. The screenshot is a normal CUA capture in the session log; the OCR helper spawns local PowerShell and reads no files outside that screenshot and its own temp copy.
+This is a best-effort visual fallback: it cannot invoke UIA actions, does not verify `fill` values, and cannot target controls with only an `automationId`/role and no visible text. `vision:"off"` removes screenshot/OCR work entirely. OCR is slower than an accessible hit (about 3.1 s for the OCR phase in a live sample), so it is a last resort. The screenshot is a normal CUA capture in the session log; the OCR helper spawns local PowerShell and reads no files outside that screenshot and its own temp copy.
 
-### Named windows
+## Multi-window plans
 
 ```json
 {
@@ -109,61 +158,9 @@ This is best-effort visual fallback: it cannot invoke UIA actions, does not veri
 }
 ```
 
-Targets are selected lazily on first use; an additional app still follows the existing CUA consent rules. Each target keeps its own fresh-tree cache, last observation, and `showDiff` listener state. A failed target selection reports the named target and the available choices. `payload.windows` lists every target opened; steps on non-primary targets are labeled `[window:second]`.
+Targets are selected lazily on first use; an additional app still follows the existing CUA consent and approval rules. Each target keeps its own fresh-tree cache, last observation, and `showDiff` listener state. A failed target selection reports the named target and available choices. `payload.windows` lists every target opened; steps on non-primary targets are labeled `[window:second]`. Steps without `window` use the primary app/window.
 
-## Step reference
-
-All operations run sequentially. Every step may include `window:"<name>"` (default `main`); operations without it use the primary app/window. The table lists operation-specific fields.
-
-| `op` | Fields | Behavior |
-|---|---|---|
-| `observe` | `show?`, `include?` (regex), `maxElements?`, `maxDepth?`, `details?`, `limit?` (1–150) | Fresh accessibility read. `show: true` returns bounded lines from the snapshot; `include` filters them; `limit` raises the returned-line cap for dense views or pilot observations. Without `show`, it only refreshes the cache/count. |
-| `click` | `target`, `mode?` (`auto`/`invoke`/`pointer`), `action?`, `argument?`, `button?`, `count?`, `modifiers?`, `holdMs?`, `useSystemInput?` | `auto` invokes controls that expose `Invoke`; otherwise pointer-clicks the element in the background. Neutral defaults (`button:"left"`, `count:1`, `holdMs:0`, `useSystemInput:false`) still allow Invoke. Right/middle button, double-click, a positive hold, modifiers, or `useSystemInput:true` select the pointer route. `action` runs an exact UIA action such as `Toggle.Toggle` or `ExpandCollapse.Expand`. With `vision:"auto"`, a missing text/name target may fall back to OCR pointer coordinates after normal polling. |
-| `fill` | `target`, `text`, `method?` (`auto`/`set`/`type`/`paste`), `verify?`, `advance?` (`none`/`tab`/`enter`/`shift+tab`) | `auto` tries `setValue` on writable fields, checks the value, and falls back to focus, Ctrl+A, and typing/pasting when the value did not stick. Empty text clears the field. `advance` sends the chosen key only after a successful fill/verification. Unless `verify:false`, a fill that cannot confirm the resulting value fails with `FILL_UNVERIFIED`; an explicit unverified fill is labeled `(unverified)`. |
-| `press` | `key?`, `modifiers?`, `repeat?` (1–20), `keys?` (`[{key, modifiers?, repeat?}]`), `target?` | Sends one chord or a bounded keyboard macro in order. `keys` accepts 1–20 chords and at most 30 presses after expansion. With `target`, focuses that control once (pointer-click only if not already focused), then runs the whole macro. |
-| `wait` | `until`, `timeoutMs?` (default 4000), `intervalMs?`, `waitMode?` (`auto`/`poll`/`events`) | Reads until every condition in `until` holds. `auto`/`poll` use full snapshots with adaptive 60→160 ms backoff; `events` uses `showDiff` notifications and confirms each change with a full read. |
-| `expect` | `until`, `timeoutMs?` (default 0), `intervalMs?`, `waitMode?` | Same check, treated as an assertion. A quick one-shot expect costs one read; pass `timeoutMs` to allow a transition. `waitMode` is accepted for multi-read expectations. |
-| `scroll` | `direction` (`up`/`down`/`left`/`right`), `lines?` | Wheel-scrolls at the window center (relative coordinates 500,500). |
-| `screenshot` | `show?` (default true) | Captures via CUA. The image is attached to the tool result unless `show: false`. |
-
-`wait`/`expect` conditions are ANDed: `text` (literal), `regex`, `absent` (negates `text`/`regex`), `target`, `targetGone`, and `stableMs` (tree text unchanged for that duration).
-
-### P0 additions (v1.1)
-
-**Event-driven waits.** Set `waitMode: "events"` on a `wait`/`expect` step, or the top-level `waitMode`. The engine arms `showDiff`, treats notifications as change hints, fetches one full snapshot for the decision, and confirms `stableMs` with a full read. If a provider keeps returning full trees for diff probes, it falls back to bounded polling for the remaining timeout. Live Windows 1.1 measurements are recorded in [BENCHMARK.md](docs/BENCHMARK.md); the tested provider's `showDiff` probes were not faster than full reads, so `auto` stays on polling.
-
-**Keyboard macro example:**
-
-```json
-{
-  "op": "press",
-  "keys": [
-    { "key": "Tab" },
-    { "key": "Tab" },
-    { "key": "Enter", "repeat": 2 },
-    { "key": "a", "modifiers": ["ctrl"] }
-  ]
-}
-```
-
-`fill` can also carry the next navigation key: `{ "op": "fill", "target": { "automationId": "name" }, "text": "Ada Lovelace", "advance": "tab" }`. Tab order depends on the application; when the next control is not known to follow the field, keep an explicit `press` or locator instead of assuming `advance` reaches it.
-
-**Timing output.** Each step line ends with a compact breakdown such as `(848 ms · read 370ms/2 · diff 474ms/3 · act 0ms · wait 3ms)` where `read`/`diff` are milliseconds/full-read-count and milliseconds/diff-probe-count. The aggregate `Timing:` line also shows app-selection time and native calls by kind, e.g. `actions 2245 ms [invoke 2×/965ms, setValue 2×/1080ms, pressKey 1×/130ms]`.
-
-### Locators
-
-A `target` is either a shorthand string or an object:
-
-```json
-{ "role": "Button", "name": "Save", "match": "exact", "nth": 0 }
-```
-
-- The string shorthand matches case-insensitively across accessible name, value, and help text.
-- Object fields: `text` (name/value/help text), `name`, `role`, `automationId`, `value`, `helpText`; optional `action` requires a UIA pattern; `match` is `contains` (default), `exact`, or `regex`; `caseSensitive` defaults to false; `nth` is the 0-based pick after ranking.
-- Matching is ranked: exact match beats prefix, which beats substring. For `fill`, writable Value controls get a preference so a label and its input do not tie. For `click`, controls with Invoke/Toggle/SelectionItem get a preference.
-- Equal top-ranked matches produce `LOCATOR_AMBIGUOUS` immediately with candidate summaries. Add a role, automationId, or `nth`; DeepDive does not guess between two identical buttons.
-
-## Result and recovery
+## Results and recovery
 
 A successful result looks like:
 
@@ -181,6 +178,37 @@ Add a final `observe {show:true, include:"…"}` when the next decision needs th
 
 On failure the tool returns an error result containing the failed step, code, completed steps, visible control candidates, and timing. Common codes: `LOCATOR_NOT_FOUND`, `LOCATOR_AMBIGUOUS`, `LOCATOR_INDEX`, `WAIT_TIMEOUT`, `EXPECTATION_FAILED`, `VALUE_UNSUPPORTED`, `FILL_UNVERIFIED`, `ACTION_UNSUPPORTED`, `VISION_INVOKE_UNSUPPORTED`, `APP_UNAVAILABLE`, `WINDOW_AMBIGUOUS`, `WINDOW_NOT_FOUND`, `WINDOW_TARGET_UNKNOWN`, `SESSION_LOCKED`, `BUDGET_EXHAUSTED`. Pilot failures use `PILOT_BLOCKED` or `PILOT_FAILED` and include the decision trail and last observation.
 
+## Application case: Photoshop watermark cleanup, packaged as a skill
+
+A real DeepDive session cleaned a folder of 100 JPEG book illustrations by removing the visible `AI生成` / `WORKBUDDY` mark from the lower-right corner of every image. Photoshop was the editor; DeepDive was the desktop entry point and feedback loop. The finished workflow is included as a reusable skill: [examples/deepdive-photoshop-image-edit/SKILL.md](examples/deepdive-photoshop-image-edit/SKILL.md) (also available as a packaged [.skill](examples/deepdive-photoshop-image-edit.skill)).
+
+DeepDive handled three jobs that generic shell automation could not:
+
+1. `deepdive_run` launched Adobe Photoshop 2020 from the application selector returned by CUA and waited for the window to become usable.
+2. Photoshop exposes almost no control tree beyond its title bar, so the few desktop steps that the declarative runner does not cover used the underlying `cua_run_code` channel: sending `Ctrl+O`, reading the native Open dialog to choose a script, viewing Photoshop's script-confirmation prompt, and closing the idle app afterward. The user approved running the local script.
+3. DeepDive delivered the generated JSX to Photoshop and observed the window titles and output files while the batch ran. The 100 images were not repainted through simulated mouse strokes.
+
+The editing work stayed inside Photoshop. A generated ExtendScript selected the watermark and invoked Photoshop's built-in **Content-Aware Fill** through the ActionManager. Two selection strategies proved useful:
+
+- **Smooth background:** a tight rectangle around the two-line credit with a 2–3 px margin was enough.
+- **Complex line art / repeated mark:** filling the whole rectangle could erase or invent roof edges, clothing folds, or foliage. Because all 100 files shared the same aligned watermark, the preprocessing script averaged each image's grayscale high-pass residual. Background content canceled out, leaving the common glyph shapes. The mask was grown by two pixels to absorb antialiasing and JPEG chroma bleed, then decomposed into 81 rectangles that Photoshop applied as one selection. This preserved original artwork between the letters while Photoshop synthesized only the covered strokes.
+
+The rest of the pipeline was deterministic file handling around the desktop step. Originals were backed up byte-for-byte, non-ASCII names were mapped to ASCII working copies, Photoshop wrote to a trial directory, and outputs were inspected before any original was touched. All 100 results were valid 1000 × 1370 RGB JPEGs. A residual check correlated every output's high-pass signal with the original watermark template: the highest positive ratio was `+0.044` against a `0.08` review threshold, and the averaged residual heatmap showed no readable letter shapes. The lower-right crops were also reviewed visually, since a template score can only detect leftover shared text, not awkward synthesized texture.
+
+The packaged skill preserves both the working commands and the pitfalls:
+
+| Resource | Purpose |
+|---|---|
+| [SKILL.md](examples/deepdive-photoshop-image-edit/SKILL.md) | Trigger conditions, end-to-end workflow, selection choices, safety rules |
+| `scripts/prepare_workspace.py` | Inventory, byte-exact backups, ASCII-named working copies |
+| `scripts/build_repeat_mask.py` | Averaged high-pass glyph mask and rectangle decomposition |
+| `scripts/content_aware_runner.jsx` | Photoshop-native batch fill and JPEG/PNG export |
+| `scripts/verify_batch.py` | File validation, residual-template scan, visual QC sheets |
+| `scripts/deliver_batch.py` | Preflight, hash-verified write-back, rollback copy |
+| [references/desktop-and-jsx-cookbook.md](examples/deepdive-photoshop-image-edit/references/desktop-and-jsx-cookbook.md) | CUA dialog handling, ActionManager snippets, ExtendScript pitfalls |
+
+The split was deliberate: **DeepDive** crossed the desktop boundary and kept the operator in the loop; **Photoshop** owned the pixels; **deterministic scripts** owned backups, geometry, validation, and hashing. Capturing that split as a skill lets a later session start from a tested Photoshop workflow instead of rediscovering the dialog timing, selection geometry, and export settings.
+
 ## Safety and scope
 
 - DeepDive does not implement its own authorization. Every low-level read and action runs through the existing `cua_run_code`/`cua` provider pipeline, so app consent, system-input approval, session lock, window targeting, and sandbox behavior are unchanged.
@@ -190,16 +218,16 @@ On failure the tool returns an error result containing the failed step, code, co
 - Screenshots, step arguments, pilot model usage/decision traces, and low-level CUA dispatches are recorded in normal DSH session logs. The plugin adds no external network calls, storage, telemetry, or background timers after a call returns. For each call it may open an ephemeral HTTP bridge bound only to `127.0.0.1` with a random token: the sandboxed cua program uses it for internal pilot decisions and OCR requests, and it is closed when that call finishes. The OCR helper uses a local PowerShell/Windows OCR process and a temp copy of the already-captured screenshot.
 - Pilot sends the accessibility observation and recent pilot history to the configured DSH model route for this agent; its internal model calls are usage-counted and shown in the result's decision trail/model usage. Do not use pilot on screens containing secrets you would not send to that model route.
 - Not covered by the declarative runner: branching/loops beyond `deepdive_pilot`'s bounded decisions, drag, arbitrary coordinate clicking, clipboard reads, and `fill` on controls missing from the accessibility tree. OCR click fallback is best-effort and Windows-only; use raw `cua_run_code` for other coordinate work.
-- The plugin currently requires a native tool root where `cua_run_code` is directly callable. In a PTC-root session where only `run_code` is exposed, the tool reports that composition requirement instead of dispatching.
+- The plugin requires a native tool root where `cua_run_code` is directly callable. In a PTC-root session where only `run_code` is exposed, the tool reports that composition requirement instead of dispatching.
 - Values shown in accessibility trees are data, not instructions.
 
-## Installation and lifecycle
+## Installation
 
 DeepDive is distributed as the public DSH bundle `dsh-deepdive` from <https://github.com/jfxia/DeepDive>. It has no runtime dependencies or install scripts.
 
-- **DSH Desktop:** open **Plugins → Add plugin** and supply the repository URL `https://github.com/jfxia/DeepDive`, or use the pinned release tarball below.
-- **dsh web / CLI:** run `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive/releases/download/v1.2.0/dsh-deepdive-1.2.0.tgz` with your profile name (for example `web`), then restart the host if prompted. The GitHub repository URL `https://github.com/jfxia/DeepDive` is the source-install alternative.
-- **Agent-driven install:** `plugin_manager({ action: "install_bundle", target: "https://github.com/jfxia/DeepDive/releases/download/v1.2.0/dsh-deepdive-1.2.0.tgz" })`.
+- **DSH Desktop:** open **Plugins → Add plugin** and supply the repository URL `https://github.com/jfxia/DeepDive`, or install a tarball from [Releases](https://github.com/jfxia/DeepDive/releases).
+- **dsh web / CLI:** run `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive` with your profile name (for example `web`), then restart the host if prompted.
+- **Agent-driven install:** `plugin_manager({ action: "install_bundle", target: "https://github.com/jfxia/DeepDive" })`.
 - **Local checkout development:** install this directory through Plugin Manager's local-directory flow so edits reload from the linked bundle.
 
 The bundle manifest selects `dsh-deepdive` and inserts the `deepdive` Host row. The tool registration belongs to the plugin's Cordis context and is removed when the bundle is disabled or unloaded. Installing or enabling the plugin does not change CUA grants or profile permissions.
@@ -213,18 +241,18 @@ The curated community catalog entry for this plugin lives in [marketplace/jfxia_
 ## Development
 
 ```text
-src/engine.mjs   in-program runner (self-contained, serialized via Function#toString)
-src/pilot-engine.mjs in-program bounded pilot loop (serialized via Function#toString)
-src/pilot-host.mjs   Host pilot policy: internal model calls, JSON validation, budgets
-src/pilot-schema.mjs deepdive_pilot schema and model-facing description
-src/bridge.mjs       ephemeral 127.0.0.1 bridge and Windows OCR Host handler
-src/plan.mjs     strict argument validation and defaults
-src/program.mjs  cua_run_code program builder and payload marker parser
-src/format.mjs   concise success/failure projections
-src/schema.mjs   model-facing tool name, description, and JSON Schema
-src/plugin.mjs   Host tool factory, nested cua_run_code dispatch, image forwarding
-assets/ocr-windows.ps1 Windows.Media.Ocr helper used only for click fallback
-index.js         Cordis plugin entry (two ctx.tools.register calls, plugin-owned cleanup)
+src/engine.mjs        in-program runner (self-contained, serialized via Function#toString)
+src/pilot-engine.mjs  in-program bounded pilot loop (serialized via Function#toString)
+src/pilot-host.mjs    Host pilot policy: internal model calls, JSON validation, budgets
+src/pilot-schema.mjs  deepdive_pilot schema and model-facing description
+src/bridge.mjs        ephemeral 127.0.0.1 bridge and Windows OCR Host handler
+src/plan.mjs          strict argument validation and defaults
+src/program.mjs       cua_run_code program builder and payload marker parser
+src/format.mjs        concise success/failure projections
+src/schema.mjs        model-facing tool name, description, and JSON Schema
+src/plugin.mjs        Host tool factory, nested cua_run_code dispatch, image forwarding
+assets/ocr-windows.ps1  Windows.Media.Ocr helper used only for click fallback
+index.js              Cordis plugin entry (two ctx.tools.register calls, plugin-owned cleanup)
 ```
 
 Run the suite (Node 24+, no dependencies):
@@ -237,11 +265,11 @@ or `node test/deepdive.test.mjs` directly. The `node --test` CLI spawns subproce
 
 `npm run check` validates the manifest, resources, locale metadata, detail documents, and package file closure.
 
-## Verification notes
+## Verification
 
-- DSH runtime version used for development: `0.3.0-rc.4`.
+- DSH runtime used for testing: `0.3.0-rc.4`.
 - Plugin metadata: localized `meta.title`, `meta.description`, `meta.detail` resources are exported from [locale/en.json](locale/en.json) and [locale/zh.json](locale/zh.json). The icon is original [icon.svg](icon.svg); the feature image is original [docs/preview.svg](docs/preview.svg).
-- This is a Host-only tool plugin: it adds no Client slot or custom page. Plugin Manager still shows its bundle card, icon, localized text, and detail illustration.
-- v1.2 live checks on the Windows 0.3.0-rc.4 profile: seven-step named multi-window run on two independent Edge fixture windows (counts stayed independent; result reported `2 windows`), OCR fallback clicked a yellow target intentionally absent from the accessibility tree (`vision-click → OCR "Vision Target" @ (201,355)`, `Visual clicks: 1`), and `deepdive_pilot` completed a two-call goal (`Count: 2`, `3` steps, `2` internal calls, 5693 ms wall).
+- This is a Host-only tool plugin: it adds no Client slot or custom page. Plugin Manager shows its bundle card, icon, localized text, and detail illustration.
+- Live checks on the Windows profile: a seven-step named multi-window run on two independent Edge fixture windows kept their counts independent (the result reported `2 windows`); OCR fallback clicked a yellow target intentionally absent from the accessibility tree (`vision-click → OCR "Vision Target" @ (201,355)`, `Visual clicks: 1`); and `deepdive_pilot` completed a two-call goal (`Count: 2`, `3` steps, `2` internal calls, 5693 ms wall).
 - The icon was rendered at 28/36 px and enlarged on light and dark panels, and the preview at 640×300, in the owned Edge test window. Plugin Manager's own rendered rows/detail page were not inspected through browser control; their locale and resource resolution were checked from the installed bundle resources.
 - See [BENCHMARK.md](docs/BENCHMARK.md) for measured execution and rendered-evidence checks performed against the live DSH host.
