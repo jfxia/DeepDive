@@ -109,6 +109,18 @@ Goal: increment the primary fixture counter from 0 to 2 and report the visible c
 
 This live run confirms the Host-to-program loopback decision bridge, internal `ctx.llm.stream()` calls, shared step validation, budget accounting, and result formatting. Cost is real: every pilot decision uses the configured model route and consumes tokens. No model latency is isolated in this single total; the deterministic policy/engine loop is covered separately by the 34 tests.
 
+## DeepDive 1.2.1 compatibility verification (DSH 0.4.0-rc.1)
+
+The 1.2.0 bundle was refused by DSH 0.4.0-rc.1 with `incompatible-version` because its manifest still required `engines.dsh: ^0.3.0-rc.4`. The 1.2.1 manifest now declares `^0.4.0-rc.1`. The 0.3.0-rc.4 → 0.4.0-rc.1 upgrade guides were checked for the surfaces this plugin uses; the applicable code change was the Computer Use coordinate rename from `relative: true` to `normalized: true`, applied to the runner's window-center scroll call.
+
+- `npm test`: **34 tests pass** (including the updated scroll-call expectation: `{x:500,y:500,normalized:true,...}`); `npm run check`: package OK at `dsh-deepdive@1.2.1`.
+- The linked bundle reloaded as `dsh-deepdive 1.2.1` on DSH Desktop **0.4.0-rc.1** (no `incompatible-version` refusal), and both registered tools were callable.
+- Live `deepdive_run` smoke on the Edge fixture: **2691 ms wall / 2655 ms engine**, 4 steps. It invoked Increment (`Count: 1`), confirmed the text, executed the migrated scroll (`scroll down 3 line(s) at window center`, 1595 ms native action time in this busy-desktop sample), and returned a final observation. No `RELATIVE_REPLACEMENT` invalid-option error occurred.
+- Live `deepdive_pilot` smoke under 0.4.0-rc.1: **7795 ms wall / 7758 ms engine**, 2 executed steps and 2 internal model calls; it clicked Increment and reported `Count: 2` with usage `input 2807 · cache read 512 · output 809 · total 4128`.
+- Live OCR fallback under 0.4.0-rc.1: the `Vision Target` control absent from the accessibility tree was clicked at `(198,354)` via Windows OCR and the page reached `Visual clicks: 1`; **2988 ms wall / 2959 ms engine**, OCR phase 1276 ms. The 0.4 screenshot path and per-call OCR bridge remain compatible.
+
+This compatibility pass re-exercised the bundle loader, both tools, the changed scroll path, pilot model calls, and OCR fallback. Named multi-window switching and the full historical timing baseline were not re-run on 0.4; they remain covered by the unchanged unit tests and the 0.3.0-rc.4 measurements above.
+
 ## Additional live checks
 
 A second 16-step workflow exercised the focused-input fast path, Tab/Enter navigation, a delayed UI transition, screenshot forwarding, and filtered evidence:

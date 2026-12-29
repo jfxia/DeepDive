@@ -4,7 +4,7 @@
 
 DeepDive 是一个面向 DeepSeek Harness 的 computer-use 宿主插件，可在**一次**工具调用中完成桌面操作。它新增两个工具：`deepdive_run` 执行可预测的声明式流程；`deepdive_pilot` 通过 DSH 模型的内部决策执行有界闭环任务。两者都把观察、定位、输入、等待、重试和证据收集留在 Host 侧。
 
-> 公共仓库：<https://github.com/jfxia/DeepDive> · 包名 `dsh-deepdive` · 已在本地 Chromium 测试页上通过端到端验证。运行需要 DSH `^0.3.0-rc.4`、已启用的 Computer Use provider，以及直接暴露 `cua_run_code` 的会话工具根。
+> 公共仓库：<https://github.com/jfxia/DeepDive> · 包名 `dsh-deepdive` · 已在本地 Chromium 测试页上通过端到端验证。运行需要 DSH `^0.4.0-rc.1`、已启用的 Computer Use provider，以及直接暴露 `cua_run_code` 的会话工具根。
 
 ## 为什么更高效
 
@@ -64,7 +64,7 @@ DeepDive 是一个面向 DeepSeek Harness 的 computer-use 宿主插件，可在
 | `press` | `key?`、`modifiers?`、`repeat?`（1–20）、`keys?`（`[{key, modifiers?, repeat?}]`）、`target?` | 顺序发送一个按键组合或有界键盘宏。`keys` 最多接受 20 个组合，展开后最多 30 次按键。带 `target` 时先聚焦该控件一次（仅当尚未聚焦才按坐标点击），再执行整个宏。 |
 | `wait` | `until`、`timeoutMs?`（默认 4000）、`intervalMs?`、`waitMode?`（`auto`/`poll`/`events`） | 读取直到 `until` 中所有条件成立。`auto`/`poll` 使用完整快照，等待间隔从 60 ms 自适应退避到 160 ms；`events` 使用 `showDiff` 变化提示，每次变化都以完整读取确认。 |
 | `expect` | `until`、`timeoutMs?`（默认 0）、`intervalMs?`、`waitMode?` | 与 `wait` 相同的检查，但作为断言。一次性的快速 `expect` 只读一次；需要等待界面过渡时传 `timeoutMs`。多读 `expect` 也接受 `waitMode`。 |
-| `scroll` | `direction`（`up`/`down`/`left`/`right`）、`lines?` | 在窗口中心滚轮滚动（相对坐标 500,500）。 |
+| `scroll` | `direction`（`up`/`down`/`left`/`right`）、`lines?` | 在窗口中心滚轮滚动（归一化坐标 500,500）。 |
 | `screenshot` | `show?`（默认 true） | 通过 CUA 截图。除 `show: false` 外，图片会随工具结果返回。 |
 
 `wait`/`expect` 的多个条件按 AND 组合：`text`（字面量）、`regex`、`absent`（否定 `text`/`regex`）、`target`、`targetGone`、`stableMs`（树文本在该时长内保持不变）。
@@ -267,7 +267,8 @@ npm test
 
 ## 验证
 
-- 测试所用 DSH 运行时：`0.3.0-rc.4`。
+- 测试所用 DSH 运行时：`0.4.0-rc.1`。
+- v1.2.1 跟随 DSH/CUA 0.4 的坐标参数改名，窗口中心滚动改为发送 `normalized: true`。清单现在声明 `engines.dsh: ^0.4.0-rc.1`，并已在运行中的 0.4.0-rc.1 profile 上重新加载和实测。
 - 插件元数据：本地化的 `meta.title`、`meta.description`、`meta.detail` 资源由 [locale/en.json](locale/en.json) 与 [locale/zh.json](locale/zh.json) 导出。图标为原创 [icon.svg](icon.svg)，特性图片为原创 [docs/preview.svg](docs/preview.svg)。
 - 这是仅 Host 的工具插件，不添加 Client slot 或自定义页面。Plugin Manager 会显示其 bundle 卡片、图标、本地化文本与详情插图。
 - Windows profile 上的实测：七步命名多窗口流程在两个独立 Edge 测试窗口上保持各自计数独立（结果报告 `2 windows`）；OCR 回退点击了一个故意不出现在辅助功能树中的黄色目标（`vision-click → OCR "Vision Target" @ (201,355)`，`Visual clicks: 1`）；`deepdive_pilot` 完成两调用目标（`Count: 2`，`3` steps，`2` internal calls，5693 ms wall）。

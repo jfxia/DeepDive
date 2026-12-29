@@ -1275,7 +1275,7 @@ export async function engineMain(cua, plan, inspect) {
       : step.direction === 'down' ? { x: 0, y: -lines }
         : step.direction === 'left' ? { x: lines, y: 0 }
           : { x: -lines, y: 0 };
-    const result = await timedNative('scroll', () => state.win.scroll({ x: 500, y: 500, relative: true, deltaLinesX: delta.x, deltaLinesY: delta.y }));
+    const result = await timedNative('scroll', () => state.win.scroll({ x: 500, y: 500, normalized: true, deltaLinesX: delta.x, deltaLinesY: delta.y }));
     dispatchOk(result, 'scroll');
     state.actions += 1;
     invalidate();

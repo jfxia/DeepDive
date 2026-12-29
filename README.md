@@ -4,7 +4,7 @@ English | [简体中文](README.zh.md)
 
 DeepDive is a DeepSeek Harness host plugin for computer-use work inside **one** tool call. It adds two tools: `deepdive_run` executes a predictable declarative workflow, while `deepdive_pilot` runs a bounded closed-loop goal with internal DSH model decisions. Both keep observation, targeting, input, waiting, retrying, and evidence collection on the Host side.
 
-> Public source: <https://github.com/jfxia/DeepDive> · Package `dsh-deepdive` · Verified end to end against local Chromium fixtures. Requires DSH `^0.3.0-rc.4`, an enabled Computer Use provider, and a session whose tool root exposes `cua_run_code` directly.
+> Public source: <https://github.com/jfxia/DeepDive> · Package `dsh-deepdive` · Verified end to end against local Chromium fixtures. Requires DSH `^0.4.0-rc.1`, an enabled Computer Use provider, and a session whose tool root exposes `cua_run_code` directly.
 
 ## Why it is efficient
 
@@ -64,7 +64,7 @@ All operations run sequentially. Every step may include `window:"<name>"` (defau
 | `press` | `key?`, `modifiers?`, `repeat?` (1–20), `keys?` (`[{key, modifiers?, repeat?}]`), `target?` | Sends one chord or a bounded keyboard macro in order. `keys` accepts up to 20 chords and 30 presses after expansion. With `target`, focuses that control once (pointer-click only if not already focused), then runs the macro. |
 | `wait` | `until`, `timeoutMs?` (default 4000), `intervalMs?`, `waitMode?` (`auto`/`poll`/`events`) | Reads until every condition in `until` holds. `auto`/`poll` use full snapshots with adaptive 60→160 ms backoff; `events` uses `showDiff` change hints and confirms each change with a full read. |
 | `expect` | `until`, `timeoutMs?` (default 0), `intervalMs?`, `waitMode?` | The same check as `wait`, treated as an assertion. A quick one-shot `expect` costs one read; pass `timeoutMs` to allow a transition. `waitMode` is accepted for multi-read expectations. |
-| `scroll` | `direction` (`up`/`down`/`left`/`right`), `lines?` | Wheel-scrolls at the window center (relative coordinates 500,500). |
+| `scroll` | `direction` (`up`/`down`/`left`/`right`), `lines?` | Wheel-scrolls at the window center (normalized coordinates 500,500). |
 | `screenshot` | `show?` (default true) | Captures via CUA. The image is attached to the tool result unless `show: false`. |
 
 `wait`/`expect` conditions are ANDed: `text` (literal), `regex`, `absent` (negates `text`/`regex`), `target`, `targetGone`, and `stableMs` (tree text unchanged for that duration).
@@ -267,7 +267,8 @@ or `node test/deepdive.test.mjs` directly. The `node --test` CLI spawns subproce
 
 ## Verification
 
-- DSH runtime used for testing: `0.3.0-rc.4`.
+- DSH runtime used for testing: `0.4.0-rc.1`.
+- v1.2.1 follows the DSH/CUA 0.4 coordinate rename by sending `normalized: true` for window-center scrolling. The manifest now declares `engines.dsh: ^0.4.0-rc.1` and the plugin was reloaded and exercised on the running 0.4.0-rc.1 profile.
 - Plugin metadata: localized `meta.title`, `meta.description`, `meta.detail` resources are exported from [locale/en.json](locale/en.json) and [locale/zh.json](locale/zh.json). The icon is original [icon.svg](icon.svg); the feature image is original [docs/preview.svg](docs/preview.svg).
 - This is a Host-only tool plugin: it adds no Client slot or custom page. Plugin Manager shows its bundle card, icon, localized text, and detail illustration.
 - Live checks on the Windows profile: a seven-step named multi-window run on two independent Edge fixture windows kept their counts independent (the result reported `2 windows`); OCR fallback clicked a yellow target intentionally absent from the accessibility tree (`vision-click → OCR "Vision Target" @ (201,355)`, `Visual clicks: 1`); and `deepdive_pilot` completed a two-call goal (`Count: 2`, `3` steps, `2` internal calls, 5693 ms wall).

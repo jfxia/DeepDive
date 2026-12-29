@@ -311,7 +311,7 @@ test('pattern action, focus-and-press, scroll, and stable wait are supported', a
   assert.equal(state.toggled, true);
   assert.ok(state.log.some(entry => entry.op === 'performAction' && entry.action === 'Toggle.Toggle'));
   assert.ok(state.log.some(entry => entry.op === 'pressKey' && entry.key === 'x' && entry.modifiers.includes('shift')));
-  assert.deepEqual(state.lastScroll, { x: 500, y: 500, relative: true, deltaLinesX: 0, deltaLinesY: -4 });
+  assert.deepEqual(state.lastScroll, { x: 500, y: 500, normalized: true, deltaLinesX: 0, deltaLinesY: -4 });
   assert.equal(payload.steps[4].via, 'wait');
   assert.match(payload.steps[4].detail, /event-driven/);
   assert.ok(payload.stats.eventWaits >= 1);
