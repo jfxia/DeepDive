@@ -11,7 +11,7 @@ const bytes = relative => fs.statSync(path.join(root, relative)).size;
 
 const manifest = JSON.parse(read('package.json'));
 assert.equal(manifest.name, 'dsh-deepdive');
-assert.equal(manifest.version, '1.2.1');
+assert.equal(manifest.version, '1.2.2');
 assert.equal(manifest.type, 'module');
 assert.equal(manifest.engines?.dsh, '^0.4.0-rc.1');
 assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
@@ -48,7 +48,7 @@ assert.match(entry, /^url: https:\/\/github\.com\/jfxia\/DeepDive$/m);
 assert.match(entry, /^name: jfxia\/DeepDive$/m);
 assert.match(entry, /^category: workflow$/m);
 assert.match(entry, /^icon: https:\/\/raw\.githubusercontent\.com\/jfxia\/DeepDive\/main\/assets\/market-icon\.png$/m);
-assert.match(entry, /^tarball: https:\/\/github\.com\/jfxia\/DeepDive\/releases\/download\/v1\.2\.1\/dsh-deepdive-1\.2\.1\.tgz$/m);
+assert.match(entry, /^tarball: https:\/\/github\.com\/jfxia\/DeepDive\/releases\/download\/v1\.2\.2\/dsh-deepdive-1\.2\.2\.tgz$/m);
 assert.equal(/^\s*#/m.test(entry), false);
 
 for (const locale of ['en', 'zh']) {
@@ -120,6 +120,8 @@ assert.match(read('src/schema.mjs'), /Windows OCR/);
 assert.match(read('src/pilot-schema.mjs'), /deepdive_pilot/);
 assert.match(read('docs/BENCHMARK.md'), /47 mock-based tests/);
 assert.match(read('docs/BENCHMARK.md'), /DeepDive 1\.2\.0 P1 measurements/);
+assert.match(read('marketplace/RELEASE_NOTES.md'), /^# DeepDive 1\.2\.2$/m);
+assert.match(read('marketplace/PR_BODY.md'), /v1\.2\.2/);
 assert.ok(read('README.md').includes('https://github.com/jfxia/DeepDive/releases'));
 assert.match(read('src/engine.mjs'), /normalized: true/);
 assert.doesNotMatch(read('src/engine.mjs'), /relative: true/);

@@ -121,6 +121,16 @@ The 1.2.0 bundle was refused by DSH 0.4.0-rc.1 with `incompatible-version` becau
 
 This compatibility pass re-exercised the bundle loader, both tools, the changed scroll path, pilot model calls, and OCR fallback. Named multi-window switching and the full historical timing baseline were not re-run on 0.4; they remain covered by the unchanged unit tests and the 0.3.0-rc.4 measurements above.
 
+## DeepDive 1.2.2 runtime hardening verification
+
+The runtime reliability pass keeps the public step and pilot argument schemas unchanged. Verification used the deterministic suite rather than a new live timing run:
+
+- `npm test`: **47 tests pass** (Node 24, no dependencies).
+- `npm run check`: package OK at `dsh-deepdive@1.2.2`.
+- The Windows OCR PowerShell helper passes a PowerShell parser check.
+- Regression tests inject hung native reads, app selection, mutating actions, `showDiff` probes, model streams, ignored cancellation, queued cancellation, and OCR budget exhaustion. They assert bounded return, `NATIVE_TIMEOUT` versus `ACTION_OUTCOME_UNKNOWN` semantics, fresh-tree reuse boundaries, heartbeat diagnostics, and bridge/OCR cleanup.
+- No real CUA provider hang was reproduced in a live desktop run, and no new latency benchmark was recorded for this patch. The live measurements above remain the reference for baseline timing and live DSH compatibility.
+
 ## Additional live checks
 
 A second 16-step workflow exercised the focused-input fast path, Tab/Enter navigation, a delayed UI transition, screenshot forwarding, and filtered evidence:

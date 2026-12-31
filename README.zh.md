@@ -275,7 +275,7 @@ npm test
 ## 验证
 
 - 测试所用 DSH 运行时：`0.4.0-rc.1`。
-- v1.2.1 跟随 DSH/CUA 0.4 的坐标参数改名，窗口中心滚动改为发送 `normalized: true`。清单现在声明 `engines.dsh: ^0.4.0-rc.1`，并已在运行中的 0.4.0-rc.1 profile 上重新加载和实测。
+- 清单声明 `engines.dsh: ^0.4.0-rc.1`，并在 DSH 0.4 Computer Use API 上以 `normalized: true` 执行窗口中心滚动。原生调用超时、进度心跳、pilot 预算与 OCR 取消由测试套件覆盖，行为已在上文说明。
 - 插件元数据：本地化的 `meta.title`、`meta.description`、`meta.detail` 资源由 [locale/en.json](locale/en.json) 与 [locale/zh.json](locale/zh.json) 导出。图标为原创 [icon.svg](icon.svg)，特性图片为原创 [docs/preview.svg](docs/preview.svg)。
 - 这是仅 Host 的工具插件，不添加 Client slot 或自定义页面。Plugin Manager 会显示其 bundle 卡片、图标、本地化文本与详情插图。
 - Windows profile 上的实测：七步命名多窗口流程在两个独立 Edge 测试窗口上保持各自计数独立（结果报告 `2 windows`）；OCR 回退点击了一个故意不出现在辅助功能树中的黄色目标（`vision-click → OCR "Vision Target" @ (201,355)`，`Visual clicks: 1`）；`deepdive_pilot` 完成两调用目标（`Count: 2`，`3` steps，`2` internal calls，5693 ms wall）。

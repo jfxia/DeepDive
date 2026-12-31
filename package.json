@@ -1,6 +1,6 @@
 {
   "name": "dsh-deepdive",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "DeepDive: run declarative or bounded closed-loop computer-use workflows inside one DeepSeek Harness tool call, with accessibility-first actions, OCR click fallback, named multi-window targets, keyboard macros, adaptive waits, fine-grained timing, and concise evidence.",
   "type": "module",
   "main": "index.js",
