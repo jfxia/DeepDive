@@ -26,6 +26,7 @@ assert.equal(manifest.exports['./locale/*.json'], './locale/*.json');
 for (const relative of [
   'index.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'LICENSE',
   'docs/DETAIL.md', 'docs/DETAIL.zh.md', 'docs/preview.svg', 'docs/BENCHMARK.md',
+  'docs/REFERENCE.md', 'docs/REFERENCE.zh.md', 'docs/CASE_STUDY.md', 'docs/CASE_STUDY.zh.md',
   'assets/market-icon.png', 'assets/ocr-windows.ps1', 'marketplace/jfxia__DeepDive.yml', 'marketplace/SUBMISSION.md', 'marketplace/PR_BODY.md',
   'locale/en.json', 'locale/zh.json', 'src/engine.mjs', 'src/plan.mjs',
   'src/program.mjs', 'src/format.mjs', 'src/schema.mjs', 'src/plugin.mjs',
@@ -108,6 +109,10 @@ assert.ok(read('README.md').includes('docs/BENCHMARK.md'));
 assert.ok(read('README.md').includes('https://github.com/jfxia/DeepDive'));
 assert.ok(read('README.zh.md').includes('docs/BENCHMARK.md'));
 assert.ok(read('README.zh.md').includes('https://github.com/jfxia/DeepDive'));
+assert.ok(read('README.md').includes('docs/REFERENCE.md'));
+assert.ok(read('README.zh.md').includes('docs/REFERENCE.zh.md'));
+assert.ok(read('README.md').includes('docs/CASE_STUDY.md'));
+assert.ok(read('README.zh.md').includes('docs/CASE_STUDY.zh.md'));
 assert.ok(read('docs/BENCHMARK.md').length > 200);
 assert.ok(bytes('README.md') < 100 * 1024);
 assert.match(read('src/schema.mjs'), /Never put passwords/);
