@@ -35,6 +35,7 @@ DeepDive 是 DeepSeek Harness 的桌面操作插件。它让智能体在一次�
 
 ## 安装
 
+- **DSH 插件市场：** 打开插件市场，搜索 **DeepDive** 并直接安装。
 - **DSH Desktop：** 打开 **Plugins → Add plugin**，提供 `https://github.com/jfxia/DeepDive`。
 - **CLI：** 运行 `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive`。
 - **Tarball：** 从 [最新 Release](https://github.com/jfxia/DeepDive/releases) 下载，再通过相同界面或 CLI 添加。

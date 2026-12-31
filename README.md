@@ -35,6 +35,7 @@ It adds two tools:
 
 ## Install
 
+- **DSH plugin marketplace:** open the plugin marketplace, search for **DeepDive**, and install it directly.
 - **DSH Desktop:** open **Plugins → Add plugin**, then use `https://github.com/jfxia/DeepDive`.
 - **CLI:** run `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive`.
 - **Tarball:** download [the latest release](https://github.com/jfxia/DeepDive/releases) and add it through the same UI or CLI.

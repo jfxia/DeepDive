@@ -176,6 +176,7 @@ Observation from the last observe (66 elements, window "..."):
 
 DeepDive 以公共 DSH bundle `dsh-deepdive` 的形式发布：<https://github.com/jfxia/DeepDive>。它没有运行时依赖，也没有安装脚本。
 
+- **DSH 插件市场：** 打开插件市场，搜索 **DeepDive** 并直接安装。
 - **DSH Desktop：** 打开 **Plugins → Add plugin**，提供仓库 URL `https://github.com/jfxia/DeepDive`，或从 [Releases](https://github.com/jfxia/DeepDive/releases) 安装 tarball。
 - **dsh web / CLI：** 运行 `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive`，将 `<profile>` 换成你的 profile 名称（例如 `web`）；如被要求，重启 host。
 - **由智能体安装：** `plugin_manager({ action: "install_bundle", target: "https://github.com/jfxia/DeepDive" })`。

@@ -176,6 +176,7 @@ On failure the tool returns an error result containing the failed step, code, co
 
 DeepDive is distributed as the public DSH bundle `dsh-deepdive` from <https://github.com/jfxia/DeepDive>. It has no runtime dependencies or install scripts.
 
+- **DSH plugin marketplace:** open the plugin marketplace, search for **DeepDive**, and install it directly.
 - **DSH Desktop:** open **Plugins → Add plugin** and supply the repository URL `https://github.com/jfxia/DeepDive`, or install a tarball from [Releases](https://github.com/jfxia/DeepDive/releases).
 - **dsh web / CLI:** run `dsh plugin --profile <profile> add https://github.com/jfxia/DeepDive` with your profile name (for example `web`), then restart the host if prompted.
 - **Agent-driven install:** `plugin_manager({ action: "install_bundle", target: "https://github.com/jfxia/DeepDive" })`.

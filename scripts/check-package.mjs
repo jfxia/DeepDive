@@ -113,6 +113,8 @@ assert.ok(read('README.md').includes('docs/REFERENCE.md'));
 assert.ok(read('README.zh.md').includes('docs/REFERENCE.zh.md'));
 assert.ok(read('README.md').includes('docs/CASE_STUDY.md'));
 assert.ok(read('README.zh.md').includes('docs/CASE_STUDY.zh.md'));
+assert.match(read('README.md'), /DSH plugin marketplace:.*\*\*DeepDive\*\*/);
+assert.match(read('README.zh.md'), /DSH 插件市场：.*\*\*DeepDive\*\*/);
 assert.ok(read('docs/BENCHMARK.md').length > 200);
 assert.ok(bytes('README.md') < 100 * 1024);
 assert.match(read('src/schema.mjs'), /Never put passwords/);
