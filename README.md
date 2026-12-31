@@ -1,6 +1,10 @@
-# DeepDive
+<p align="center">
+  <img src="assets/market-icon.png" alt="DeepDive logo" width="128">
+</p>
 
-English | [简体中文](README.zh.md)
+<h1 align="center">DeepDive</h1>
+
+<p align="center">English | <a href="README.zh.md">简体中文</a></p>
 
 **One tool call. A whole desktop workflow.**
 

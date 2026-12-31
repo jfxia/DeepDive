@@ -1,6 +1,10 @@
-# DeepDive
+<p align="center">
+  <img src="assets/market-icon.png" alt="DeepDive logo" width="128">
+</p>
 
-[English](README.md) | 简体中文
+<h1 align="center">DeepDive</h1>
+
+<p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 **一次工具调用，完成整段桌面流程。**
 
