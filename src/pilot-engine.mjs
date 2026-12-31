@@ -15,6 +15,8 @@ export async function pilotMain(cua, plan, inspect, engineMain) {
   const noop = () => {};
   const images = [];
   const executed = [];
+  const session = { apps: new Map(), windows: new Map() };
+  let windowSelector = plan.window;
   const clip = (value, max) => {
     const text = String(value ?? '');
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -23,7 +25,7 @@ export async function pilotMain(cua, plan, inspect, engineMain) {
   const stepPlan = (steps, timeoutMs) => ({
     description: plan.description,
     app: plan.app,
-    ...(plan.window === undefined ? {} : { window: plan.window }),
+    ...(windowSelector === undefined ? {} : { window: windowSelector }),
     ...(plan.windows !== undefined && Object.keys(plan.windows).length > 0 ? { windows: plan.windows } : {}),
     steps,
     timeoutMs: Math.max(750, Math.floor(timeoutMs)),
@@ -34,6 +36,7 @@ export async function pilotMain(cua, plan, inspect, engineMain) {
     waitMode: plan.waitMode,
     vision: plan.vision,
     ...(plan.vision !== 'off' && plan.bridge !== undefined ? { visionBridge: plan.bridge } : {}),
+    ...(plan.bridge === undefined ? {} : { progressBridge: plan.bridge }),
   });
 
   const post = async (pathName, body, minTimeoutMs) => {
@@ -43,7 +46,7 @@ export async function pilotMain(cua, plan, inspect, engineMain) {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-deepdive-bridge': plan.bridge.token },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(Math.max(minTimeoutMs, Math.min(120000, remaining + 1000))),
+      signal: AbortSignal.timeout(Math.max(1, Math.min(120000, minTimeoutMs, remaining))),
     });
     let data;
     try {
@@ -90,12 +93,13 @@ export async function pilotMain(cua, plan, inspect, engineMain) {
         maxElements: plan.maxElements,
         maxDepth: plan.maxDepth,
         limit: plan.observeLimit,
-      }], Math.min(30000, deadline - now() - 50)), noop);
+      }], Math.min(30000, deadline - now() - 50)), noop, { session });
       if (observeRun.payload.ok !== true) {
         throw new Error(`Pilot observation failed: ${observeRun.payload.error?.message ?? 'unknown observation error'}`);
       }
       observation = observeRun.payload.observation;
       currentWindow = observeRun.payload.window;
+      if (currentWindow?.id !== undefined) windowSelector = { id: String(currentWindow.id) };
 
       iteration += 1;
       const decision = await post('/pilot/decide', {
@@ -134,7 +138,7 @@ export async function pilotMain(cua, plan, inspect, engineMain) {
         throw new Error('Pilot bridge returned an invalid decision');
       }
       if (now() >= deadline - 500) throw new Error(`Pilot time budget exhausted after ${budget} ms`);
-      const actionRun = await engineMain(cua, stepPlan(decision.actions, Math.min(30000, deadline - now() - 50)), noop);
+      const actionRun = await engineMain(cua, stepPlan(decision.actions, Math.min(30000, deadline - now() - 50)), noop, { session });
       for (const image of actionRun.images) images.push(image);
       for (const step of actionRun.payload.steps) {
         executed.push({ ...step, n: executed.length + 1 });

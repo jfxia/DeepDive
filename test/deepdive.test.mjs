@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { mock, test as nodeTest } from 'node:test';
 
 import { engineMain } from '../src/engine.mjs';
-import { startLocalBridge } from '../src/bridge.mjs';
+import { createOcrHandler, startLocalBridge } from '../src/bridge.mjs';
 import { formatFailure, formatPilotFailure, formatPilotSuccess, formatSuccess } from '../src/format.mjs';
 import { DEFAULTS, DeepDiveInputError, normalizePlan } from '../src/plan.mjs';
 import { createDeepDiveTool } from '../src/plugin.mjs';
@@ -19,6 +22,19 @@ async function run(args, mockOptions) {
 }
 
 const base = (steps, extra = {}) => ({ description: 'Exercise the DeepDive fixture', app: 'mock-app', steps, ...extra });
+const never = () => new Promise(() => {});
+const TEST_TIMEOUT_MS = 5000;
+const test = (name, fn) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, fn);
+
+function withDeadline(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} did not settle within ${ms} ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 test('happy path: one plan invokes, fills via setValue, saves, waits, and returns filtered evidence', async () => {
   const text = 'Hello DeepDive';
@@ -534,7 +550,7 @@ test('Host tool runs cua_run_code, forwards summary plus images, and preserves n
   assert.equal(calls[0].log, undefined);
   const nestedArgs = JSON.parse(calls[0].calls[0].arguments);
   assert.equal(nestedArgs.description, args.description);
-  assert.equal(nestedArgs.timeoutMs, 90000);
+  assert.equal(nestedArgs.timeoutMs, 94000);
   assert.match(nestedArgs.code, /__DEEPDIVE_RESULT_V1__/);
   assert.equal(value.blocks.length, 2);
   assert.equal(value.blocks[1], image);
@@ -797,6 +813,7 @@ test('pilot policy streams internal decisions, validates actions, accumulates us
   assert.equal(second.success, true);
   assert.equal(second.evidence, 'Count: 1');
   assert.equal(policy.state.modelCalls, 2);
+  assert.equal(policy.state.stepsExecuted, 1);
   assert.equal(policy.state.done, true);
   assert.equal(policy.state.history[0].result.ok, true);
   assert.match(fake.calls[1].messages[0].content[0].text, /result: ok=true/);
@@ -834,6 +851,7 @@ test('pilotMain runs the observe-decide-act loop inside one program and reports 
   const mock = createMockCua();
   const requests = [];
   const bridge = await startLocalBridge(async (url, body) => {
+    if (url === '/progress') return { ok: true };
     assert.equal(url, '/pilot/decide');
     requests.push(body);
     if (requests.length === 1) {
@@ -857,6 +875,11 @@ test('pilotMain runs the observe-decide-act loop inside one program and reports 
     assert.equal(mock.state.count, 1);
     assert.equal(outcome.payload.steps.length, 1);
     assert.equal(outcome.payload.steps[0].op, 'click');
+    assert.equal(mock.state.log.filter(entry => entry.op === 'getCapabilities').length, 1, 'pilot reuses capabilities across its engine calls');
+    assert.equal(mock.state.log.filter(entry => entry.op === 'getApp').length, 1, 'pilot reuses the app handle');
+    assert.equal(mock.state.log.filter(entry => entry.op === 'getWindows').length, 1, 'a pinned window id does not re-enumerate windows');
+    assert.equal(mock.state.log.filter(entry => entry.op === 'getWindow').length, 1, 'pilot reuses the window handle');
+    assert.ok(mock.state.log.filter(entry => entry.op === 'getAccessibilityTree').length >= 3, 'each pilot round still reads a fresh tree');
     assert.equal(requests.length, 2);
     assert.ok(requests[0].remainingMs > 0);
     const formatted = formatPilotSuccess(outcome.payload, { policy: { modelCalls: 2, usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 }, history: [] }, hostElapsedMs: 500 });
@@ -872,6 +895,7 @@ test('pilotMain surfaces a blocked decision and failed action results to the nex
   const mock = createMockCua();
   let calls = 0;
   const bridge = await startLocalBridge(async (url, body) => {
+    if (url === '/progress') return { ok: true };
     calls += 1;
     if (calls === 1) return { type: 'actions', actions: [{ op: 'click', target: 'Missing target' }] };
     assert.equal(body.lastResult.ok, false);
@@ -897,4 +921,501 @@ test('pilotMain surfaces a blocked decision and failed action results to the nex
   const code = buildPilotProgram({ description: 'serialize pilot' });
   assert.match(code, /const __deepdivePilot/);
   assert.ok(code.includes(PAYLOAD_MARKER));
+});
+
+test('engine heartbeats expose step and native context without carrying typed text', async () => {
+  const mock = createMockCua();
+  const events = [];
+  let complete;
+  let setValueStart;
+  const completed = new Promise(resolve => { complete = resolve; });
+  const setValue = new Promise(resolve => { setValueStart = resolve; });
+  const bridge = await startLocalBridge(async (url, body) => {
+    assert.equal(url, '/progress');
+    events.push(body);
+    if (body.phase === 'step-complete') complete(body);
+    if (body.phase === 'native-start' && body.nativeKind === 'setValue') setValueStart(body);
+    return { ok: true };
+  });
+  try {
+    const plan = normalizePlan(base([
+      { op: 'fill', name: 'Enter a private note', target: { automationId: 'notes' }, text: 'PRIVATE-VALUE-42' },
+    ]));
+    plan.progressBridge = { url: bridge.url, token: bridge.token };
+    const outcome = await engineMain(mock.cua, plan, () => {});
+    assert.equal(outcome.payload.ok, true, JSON.stringify(outcome.payload.error));
+    const [completedEvent, nativeEvent] = await withDeadline(Promise.all([completed, setValue]), 1500, 'engine heartbeats');
+    assert.equal(completedEvent.step, 1);
+    assert.equal(completedEvent.op, 'fill');
+    assert.equal(completedEvent.name, 'Enter a private note');
+    assert.equal(nativeEvent.step, 1);
+    assert.equal(nativeEvent.op, 'fill');
+    assert.equal(nativeEvent.nativeKind, 'setValue');
+    assert.equal(nativeEvent.mutating, true);
+    for (const event of events) {
+      assert.equal(Object.hasOwn(event, 'text'), false);
+      assert.equal(Object.hasOwn(event, 'value'), false);
+      assert.equal(Object.hasOwn(event, 'locator'), false);
+      assert.equal(Object.hasOwn(event, 'target'), false);
+      assert.equal(JSON.stringify(event).includes('PRIVATE-VALUE-42'), false);
+    }
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('a hung native read returns NATIVE_TIMEOUT with step diagnostics inside the workflow budget', async () => {
+  const mock = createMockCua();
+  mock.win.getAccessibilityTree = never;
+  const started = Date.now();
+  const outcome = await withDeadline(engineMain(mock.cua, normalizePlan(base([
+    { op: 'observe', name: 'Hung read' },
+  ], { timeoutMs: 1000, vision: 'off' })), () => {}), 2500, 'hung read');
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.payload.ok, false);
+  assert.equal(outcome.payload.error.code, 'NATIVE_TIMEOUT');
+  assert.equal(outcome.payload.error.nativeKind, 'getAccessibilityTree');
+  assert.equal(outcome.payload.error.outcome, 'not-completed');
+  assert.equal(outcome.payload.error.step, 1);
+  assert.equal(outcome.payload.error.op, 'observe');
+  assert.equal(outcome.payload.error.name, 'Hung read');
+  assert.equal(outcome.payload.steps.length, 0);
+  assert.match(outcome.payload.error.message, /read-only call was abandoned/);
+  assert.ok(typeof outcome.payload.error.waitedMs === 'number' && outcome.payload.error.waitedMs > 0);
+  assert.ok(elapsed < 2000, `hung read took ${elapsed} ms`);
+});
+
+test('a hung native action reports an unknown outcome and is never retried', async () => {
+  const mock = createMockCua();
+  mock.win.invoke = function invoke(id) {
+    mock.state.log.push({ op: 'invoke', id });
+    return never();
+  };
+  const started = Date.now();
+  const outcome = await withDeadline(engineMain(mock.cua, normalizePlan(base([
+    { op: 'click', name: 'Hung invoke', target: { automationId: 'increment' } },
+  ], { timeoutMs: 1000, vision: 'off' })), () => {}), 2500, 'hung invoke');
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.payload.ok, false);
+  assert.equal(outcome.payload.error.code, 'ACTION_OUTCOME_UNKNOWN');
+  assert.equal(outcome.payload.error.nativeKind, 'invoke');
+  assert.equal(outcome.payload.error.outcome, 'unknown');
+  assert.equal(outcome.payload.error.step, 1);
+  assert.equal(outcome.payload.error.op, 'click');
+  assert.match(outcome.payload.error.message, /outcome is unknown; inspect the application state before retrying/);
+  assert.equal(outcome.payload.steps.length, 0);
+  assert.equal(mock.state.log.filter(entry => entry.op === 'invoke').length, 1);
+  assert.match(formatFailure(outcome.payload), /ACTION_OUTCOME_UNKNOWN/);
+  assert.match(formatFailure(outcome.payload), /No failed action was replayed automatically/);
+  assert.ok(elapsed < 2000, `hung action took ${elapsed} ms`);
+});
+
+test('a timed-out app selection reports that the application may still be launching', async () => {
+  const mock = createMockCua();
+  mock.cua.getApp = function getApp(selector) {
+    mock.state.log.push({ op: 'getApp', selector });
+    return never();
+  };
+  const started = Date.now();
+  const outcome = await withDeadline(engineMain(mock.cua, normalizePlan(base([
+    { op: 'observe', name: 'After app selection' },
+  ], { timeoutMs: 1000, vision: 'off' })), () => {}), 2500, 'hung app selection');
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.payload.ok, false);
+  assert.equal(outcome.payload.error.code, 'ACTION_OUTCOME_UNKNOWN');
+  assert.equal(outcome.payload.error.nativeKind, 'getApp');
+  assert.equal(outcome.payload.error.outcome, 'unknown');
+  assert.equal(outcome.payload.error.step, undefined);
+  assert.match(outcome.payload.error.message, /outcome is unknown; inspect the application state before retrying/);
+  assert.equal(outcome.payload.steps.length, 0);
+  assert.equal(mock.state.log.filter(entry => entry.op === 'getApp').length, 1);
+  assert.ok(elapsed < 2000, `hung app selection took ${elapsed} ms`);
+});
+
+test('a stalled showDiff probe fails with NATIVE_TIMEOUT instead of masking it as a wait timeout', async () => {
+  const mock = createMockCua();
+  const normalRead = mock.win.getAccessibilityTree.bind(mock.win);
+  let stalledProbes = 0;
+  mock.win.getAccessibilityTree = opts => {
+    if (opts?.showDiff === true) {
+      stalledProbes += 1;
+      return never();
+    }
+    return normalRead(opts);
+  };
+  const started = Date.now();
+  const outcome = await withDeadline(engineMain(mock.cua, normalizePlan(base([
+    { op: 'wait', name: 'Watch a stalled provider', until: { text: 'Count: 99' }, timeoutMs: 200, waitMode: 'events' },
+  ], { timeoutMs: 1000, vision: 'off' })), () => {}), 2000, 'stalled showDiff');
+  const elapsed = Date.now() - started;
+  assert.equal(outcome.payload.ok, false);
+  assert.equal(outcome.payload.error.code, 'NATIVE_TIMEOUT');
+  assert.equal(outcome.payload.error.nativeKind, 'getAccessibilityTree');
+  assert.equal(outcome.payload.error.outcome, 'not-completed');
+  assert.equal(outcome.payload.error.op, 'wait');
+  assert.equal(stalledProbes, 1);
+  assert.ok(elapsed < 2000, `stalled watch took ${elapsed} ms`);
+});
+
+test('Host failure diagnostics include the last bridge progress heartbeat', async () => {
+  let posted = false;
+  const ctx = {
+    tools: {
+      get: name => name === 'cua_run_code' ? { name } : undefined,
+      async execute(input) {
+        const nestedArgs = JSON.parse(input.calls[0].arguments);
+        const found = /"progressBridge":(\{[^}]+\})/.exec(nestedArgs.code);
+        assert.ok(found, 'the serialized plan carries the progress bridge');
+        const bridge = JSON.parse(found[1]);
+        const timestamp = Date.now();
+        const postProgress = async event => {
+          const response = await fetch(`${bridge.url}/progress`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-deepdive-bridge': bridge.token },
+            body: JSON.stringify({ run: timestamp, at: timestamp, step: 1, op: 'click', name: 'Save', window: 'main', ...event }),
+          });
+          assert.equal(response.status, 200);
+          await response.arrayBuffer();
+        };
+        await postProgress({ seq: 2, elapsedMs: 123, phase: 'native-start', nativeKind: 'invoke', mutating: true });
+        await postProgress({ seq: 1, elapsedMs: 100, phase: 'step-start' });
+        posted = true;
+        return {
+          results: [{ callId: input.calls[0].id, result: { isError: true, value: null, error: { message: 'program aborted' }, content: [] } }],
+          additionalContexts: [],
+          concluded: false,
+        };
+      },
+    },
+  };
+  const exec = { agent: { id: 'agent-progress' }, callId: 'call-progress', signal: new AbortController().signal };
+  await assert.rejects(withDeadline(createDeepDiveTool(ctx).execute(base([
+    { op: 'click', name: 'Save', target: 'Save' },
+  ]), exec), 2000, 'Host progress failure'), error => {
+    assert.match(error.message, /Last progress: step 1 \(click: Save\): waiting for native invoke action since engine elapsed 123 ms; heartbeat received \d+ ms ago/);
+    return true;
+  });
+  assert.equal(posted, true);
+});
+
+test('Host safety guard returns even when the nested dispatcher ignores cancellation', async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let releaseDispatch;
+  const ignored = new Promise(resolve => { releaseDispatch = resolve; });
+  let markStarted;
+  const dispatchStarted = new Promise(resolve => { markStarted = resolve; });
+  const ctx = {
+    tools: {
+      get: name => name === 'cua_run_code' ? { name } : undefined,
+      execute(input) {
+        markStarted(input);
+        return ignored.then(() => ({
+          results: [{ callId: input.calls[0].id, result: { isError: true, value: null, error: { message: 'late nested failure' }, content: [] } }],
+          additionalContexts: [],
+          concluded: false,
+        }));
+      },
+    },
+  };
+  const exec = { agent: { id: 'agent-safety' }, callId: 'call-safety', signal: new AbortController().signal };
+  mock.timers.enable({ apis: ['setTimeout'] });
+  let fallbackTimer;
+  try {
+    const pending = createDeepDiveTool(ctx).execute(base([{ op: 'observe' }], { timeoutMs: 1000 }), exec);
+    await dispatchStarted;
+    mock.timers.tick(11000);
+    const fallback = new Promise(resolve => {
+      fallbackTimer = realSetTimeout(() => {
+        releaseDispatch();
+        resolve('dispatcher settled late');
+      }, 1000);
+    });
+    const outcome = await Promise.race([
+      pending.then(value => ({ value }), error => ({ error })),
+      fallback,
+    ]);
+    if (outcome === 'dispatcher settled late') {
+      await pending.catch(() => {});
+      assert.fail('Host safety guard waited for a dispatcher that ignored cancellation');
+    }
+    assert.ok(outcome.error);
+    assert.match(outcome.error.message, /DeepDive host safety timeout after 11000 ms.*Last progress:/);
+  } finally {
+    realClearTimeout(fallbackTimer);
+    mock.timers.reset();
+  }
+});
+
+test('a cancellation queued before dispatch does not start the nested tool', async () => {
+  const controller = new AbortController();
+  let gets = 0;
+  let executeCalls = 0;
+  const ctx = {
+    tools: {
+      get(name) {
+        if (name !== 'cua_run_code') return undefined;
+        gets += 1;
+        if (gets === 2) queueMicrotask(() => controller.abort(new Error('cancelled during setup')));
+        return { name };
+      },
+      async execute() {
+        executeCalls += 1;
+        throw new Error('a cancelled dispatch must not start');
+      },
+    },
+  };
+  const exec = { agent: { id: 'agent-queued-cancel' }, callId: 'call-queued-cancel', signal: controller.signal };
+  await assert.rejects(withDeadline(createDeepDiveTool(ctx).execute(base([
+    { op: 'observe' },
+  ]), exec), 2000, 'queued cancellation'), /cancelled before completion/);
+  assert.equal(gets, 2);
+  assert.equal(executeCalls, 0);
+});
+
+test('pilot model timeouts bound silent and stalled streams even when the provider ignores abort', async () => {
+  const plan = normalizePilotArgs({ description: 'Pilot model timeout', goal: 'Inspect the window', app: 'mock-app', maxSteps: 3, maxModelCalls: 4 });
+  const body = {
+    observation: { window: { id: 'w', title: 'Demo' }, windows: [], text: { nodeCount: 1, lines: ['- Button "Go"'], omitted: 0 } },
+    remainingMs: 60000,
+  };
+  const selection = { provider: 'fake', model: 'fake' };
+  const silent = {
+    llm: {
+      stream() {
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next() { return never(); },
+        };
+      },
+    },
+  };
+  let policy = createPilotPolicy({
+    ctx: silent, plan, selection, signal: new AbortController().signal,
+    modelTimeouts: { callMs: 80, firstTokenMs: 20 },
+  });
+  let started = Date.now();
+  let reply = await withDeadline(policy.handle(body), 800, 'silent pilot stream');
+  assert.equal(reply.type, 'fail');
+  assert.match(reply.message, /produced no output within 20 ms/);
+  assert.ok(Date.now() - started < 500);
+
+  let yielded = false;
+  const stalledAfterFirstChunk = {
+    llm: {
+      stream() {
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next() {
+            if (!yielded) {
+              yielded = true;
+              return Promise.resolve({ done: false, value: { type: 'text-delta', index: 0, text: '{"thought":' } });
+            }
+            return never();
+          },
+          return() { return Promise.resolve({ done: true }); },
+        };
+      },
+    },
+  };
+  policy = createPilotPolicy({
+    ctx: stalledAfterFirstChunk, plan, selection, signal: new AbortController().signal,
+    modelTimeouts: { callMs: 500, firstTokenMs: 20 },
+  });
+  started = Date.now();
+  reply = await withDeadline(policy.handle({ ...body, remainingMs: 35 }), 800, 'stalled pilot stream');
+  assert.equal(reply.type, 'fail');
+  const stallLimit = /timed out after (\d+) ms/.exec(reply.message);
+  assert.ok(stallLimit, reply.message);
+  assert.ok(Number(stallLimit[1]) > 0 && Number(stallLimit[1]) <= 35, reply.message);
+  assert.ok(Date.now() - started < 500);
+
+  let attempts = 0;
+  const retriesShareTheBudget = {
+    llm: {
+      stream() {
+        attempts += 1;
+        const thisAttempt = attempts;
+        return (async function* () {
+          if (thisAttempt === 1) {
+            yield { type: 'block-start', index: 0, blockType: 'text' };
+            await new Promise(resolve => setTimeout(resolve, 70));
+            yield { type: 'text-delta', index: 0, text: 'not a valid decision' };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+            return;
+          }
+          await never();
+        })();
+      },
+    },
+  };
+  policy = createPilotPolicy({
+    ctx: retriesShareTheBudget, plan, selection, signal: new AbortController().signal,
+    modelTimeouts: { callMs: 1000, firstTokenMs: 500 },
+  });
+  started = Date.now();
+  reply = await withDeadline(policy.handle({ ...body, remainingMs: 200 }), 800, 'pilot retry budget');
+  assert.equal(reply.type, 'fail');
+  assert.equal(attempts, 2);
+  const remaining = /(?:timed out after|produced no output within) (\d+) ms/.exec(reply.message);
+  assert.ok(remaining, reply.message);
+  assert.ok(Number(remaining[1]) < 180, `retry reused the original time budget: ${reply.message}`);
+  assert.ok(Date.now() - started < 500);
+
+  let preAbortedStreamCalls = 0;
+  const preAbortedController = new AbortController();
+  preAbortedController.abort(new Error('caller cancelled the pilot test'));
+  const preAborted = {
+    llm: {
+      stream() {
+        preAbortedStreamCalls += 1;
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next() { return never(); },
+        };
+      },
+    },
+  };
+  policy = createPilotPolicy({
+    ctx: preAborted, plan, selection, signal: preAbortedController.signal,
+    modelTimeouts: { callMs: 500, firstTokenMs: 20 },
+  });
+  reply = await withDeadline(policy.handle(body), 500, 'pre-aborted pilot stream');
+  assert.equal(reply.type, 'fail');
+  assert.match(reply.message, /caller cancelled the pilot test/);
+  assert.equal(preAbortedStreamCalls, 0);
+  assert.equal(policy.state.modelCalls, 0);
+});
+
+test('pilotMain post requests honor the remaining pilot budget', async () => {
+  const mock = createMockCua();
+  let sawAbort = false;
+  let markAborted;
+  const aborted = new Promise(resolve => { markAborted = resolve; });
+  const bridge = await startLocalBridge(async (url, body, context = {}) => {
+    if (url === '/progress') return { ok: true };
+    assert.equal(url, '/pilot/decide');
+    return await new Promise((_resolve, reject) => {
+      const onAbort = () => {
+        sawAbort = true;
+        markAborted();
+        reject(new Error('pilot decision request aborted'));
+      };
+      if (context.signal?.aborted) onAbort();
+      else context.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  });
+  try {
+    const plan = normalizePilotArgs({
+      description: 'Pilot post budget', goal: 'Inspect the window', app: 'mock-app', maxSteps: 3, maxModelCalls: 3, vision: 'off', timeoutMs: 1200,
+    });
+    plan.bridge = { url: bridge.url, token: bridge.token };
+    const started = Date.now();
+    const outcome = await withDeadline(pilotMain(mock.cua, plan, () => {}, engineMain), 2500, 'pilot post budget');
+    const elapsed = Date.now() - started;
+    assert.equal(outcome.payload.ok, false);
+    assert.equal(outcome.payload.status, 'failed');
+    await Promise.race([aborted, new Promise(resolve => setTimeout(resolve, 1000))]);
+    assert.equal(sawAbort, true, 'the Host decision handler observes the cancelled request');
+    assert.ok(elapsed < 2500, `pilot decision timeout took ${elapsed} ms`);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('bridge close aborts in-flight handlers and settles promptly', async () => {
+  let startHandler;
+  const started = new Promise(resolve => { startHandler = resolve; });
+  let handlerSawAbort = false;
+  const bridge = await startLocalBridge(async (url, body, context = {}) => {
+    if (url === '/progress') return { ok: true };
+    startHandler();
+    return await new Promise((_resolve, reject) => {
+      const onAbort = () => {
+        handlerSawAbort = true;
+        reject(new Error('bridge handler aborted'));
+      };
+      if (context.signal?.aborted) onAbort();
+      else context.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }, { closeGraceMs: 100 });
+  let requestSettled = false;
+  const pending = fetch(`${bridge.url}/hold`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-deepdive-bridge': bridge.token },
+    body: '{}',
+  }).then(() => { requestSettled = true; }, () => { requestSettled = true; });
+  await started;
+  const closeStarted = Date.now();
+  await bridge.close();
+  const closeElapsed = Date.now() - closeStarted;
+  assert.equal(handlerSawAbort, true);
+  assert.ok(closeElapsed < 1000, `bridge close took ${closeElapsed} ms`);
+  await pending;
+  assert.equal(requestSettled, true);
+});
+
+test('the Windows OCR handler passes the Host timeout and abort signal to its child process', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'deepdive-ocr-'));
+  const imagePath = path.join(directory, 'screen.png');
+  await fs.writeFile(imagePath, 'fake image');
+  let startHandler;
+  const started = new Promise(resolve => { startHandler = resolve; });
+  let seenOptions;
+  const controller = new AbortController();
+  const handler = createOcrHandler({
+    scriptPath: 'ocr-windows.ps1',
+    platform: 'win32',
+    powershell: 'powershell.exe',
+    execFile(command, args, options) {
+      seenOptions = options;
+      startHandler({ command, args });
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(new Error('child process aborted')), { once: true });
+      });
+    },
+  });
+  const pending = handler('/vision/ocr', { path: imagePath }, { signal: controller.signal })
+    .then(value => ({ ok: true, value }), error => ({ ok: false, error }));
+  try {
+    await started;
+    assert.equal(seenOptions.timeout, 10000);
+    assert.equal(seenOptions.signal, controller.signal);
+    controller.abort(new Error('test abort'));
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.match(result.error.message, /Windows OCR helper failed: child process aborted/);
+  } finally {
+    controller.abort();
+    await pending;
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('OCR fallback requests stop at the remaining workflow deadline', async () => {
+  const mock = createMockCua();
+  let calls = 0;
+  const bridge = await startLocalBridge(async (url, body, context = {}) => {
+    assert.equal(url, '/vision/ocr');
+    calls += 1;
+    return await new Promise((_resolve, reject) => {
+      context.signal.addEventListener('abort', () => reject(new Error('OCR request aborted')), { once: true });
+    });
+  });
+  try {
+    const plan = normalizePlan(base([
+      { op: 'click', name: 'OCR budget', target: 'Visual Only' },
+    ], { timeoutMs: 1000, locateTimeoutMs: 100, pollMs: 20 }));
+    plan.visionBridge = { url: bridge.url, token: bridge.token };
+    const started = Date.now();
+    const outcome = await withDeadline(engineMain(mock.cua, plan, () => {}), 2000, 'OCR budget');
+    const elapsed = Date.now() - started;
+    assert.equal(outcome.payload.ok, false);
+    assert.equal(outcome.payload.error.code, 'BUDGET_EXHAUSTED');
+    assert.equal(outcome.payload.error.op, 'click');
+    assert.equal(calls, 1);
+    assert.ok(elapsed < 1600, `OCR budget stop took ${elapsed} ms`);
+  } finally {
+    await bridge.close();
+  }
 });

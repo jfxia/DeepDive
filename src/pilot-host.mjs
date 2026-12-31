@@ -8,6 +8,11 @@ export const PILOT_DEFAULTS = Object.freeze({
   timeoutMs: 120000,
 });
 
+export const PILOT_MODEL_LIMITS = Object.freeze({
+  callMs: 30000,
+  firstTokenMs: 8000,
+});
+
 const PILOT_TOP_LEVEL = new Set([
   'description', 'goal', 'app', 'window', 'windows', 'maxSteps', 'maxModelCalls', 'observeLimit',
   'timeoutMs', 'locateTimeoutMs', 'pollMs', 'maxElements', 'maxDepth', 'waitMode', 'vision',
@@ -211,35 +216,83 @@ function addUsage(target, usage) {
   }
 }
 
-async function streamPilotText(ctx, selection, system, prompt, signal, maxTokens) {
+async function streamPilotText(ctx, selection, system, prompt, signal, maxTokens, limits = {}) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Pilot model call aborted by the caller');
+  }
   const parts = new Map();
   let finish;
   let usage;
-  for await (const chunk of ctx.llm.stream({
-    provider: selection.provider,
-    model: selection.model,
-    ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
-    system,
-    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-    maxTokens,
-    signal,
-  })) {
-    if (chunk.type === 'block-start') {
-      if (chunk.blockType === 'text' && !parts.has(chunk.index)) parts.set(chunk.index, { text: '' });
-    } else if (chunk.type === 'text-delta') {
-      const part = parts.get(chunk.index) ?? { text: '' };
-      part.text += chunk.text;
-      parts.set(chunk.index, part);
-    } else if (chunk.type === 'block-end') {
-      if (chunk.block?.type === 'text') {
-        const part = parts.get(chunk.index) ?? { text: '' };
-        if (part.text === '') part.text = chunk.block.text;
-        parts.set(chunk.index, part);
+  const remainingMs = Math.max(1, Math.floor(limits.remainingMs ?? limits.callMs ?? PILOT_MODEL_LIMITS.callMs));
+  const callMs = Math.max(1, Math.min(limits.callMs ?? PILOT_MODEL_LIMITS.callMs, remainingMs));
+  const firstTokenMs = Math.max(1, Math.min(limits.firstTokenMs ?? PILOT_MODEL_LIMITS.firstTokenMs, callMs));
+  const controller = new AbortController();
+  let rejectStopped;
+  const stopped = new Promise((_, reject) => { rejectStopped = reject; });
+  // The race below consumes this rejection while a provider is pending. Mark
+  // it handled for the paths where model setup fails before that race starts.
+  void stopped.catch(() => {});
+  const abortCall = reason => {
+    if (controller.signal.aborted) return;
+    controller.abort(reason);
+    rejectStopped(reason);
+  };
+  const onExternalAbort = () => abortCall(signal?.reason instanceof Error ? signal.reason : new Error('Pilot model call aborted by the caller'));
+  if (signal?.aborted) onExternalAbort();
+  else signal?.addEventListener('abort', onExternalAbort, { once: true });
+  let callTimer;
+  let firstTokenTimer;
+  if (!controller.signal.aborted) {
+    callTimer = setTimeout(() => abortCall(new Error(`Pilot model call timed out after ${callMs} ms`)), callMs);
+    firstTokenTimer = setTimeout(() => abortCall(new Error(`Pilot model produced no output within ${firstTokenMs} ms`)), firstTokenMs);
+  }
+  let iterator;
+  let sawOutput = false;
+  try {
+    iterator = ctx.llm.stream({
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      maxTokens,
+      signal: controller.signal,
+    })[Symbol.asyncIterator]();
+    while (true) {
+      const next = await Promise.race([iterator.next(), stopped]);
+      if (next.done) break;
+      const chunk = next.value;
+      if (!sawOutput) {
+        sawOutput = true;
+        clearTimeout(firstTokenTimer);
       }
-    } else if (chunk.type === 'usage') {
-      usage = chunk.usage;
-    } else if (chunk.type === 'finish') {
-      finish = chunk.reason;
+      if (chunk.type === 'block-start') {
+        if (chunk.blockType === 'text' && !parts.has(chunk.index)) parts.set(chunk.index, { text: '' });
+      } else if (chunk.type === 'text-delta') {
+        const part = parts.get(chunk.index) ?? { text: '' };
+        part.text += chunk.text;
+        parts.set(chunk.index, part);
+      } else if (chunk.type === 'block-end') {
+        if (chunk.block?.type === 'text') {
+          const part = parts.get(chunk.index) ?? { text: '' };
+          if (part.text === '') part.text = chunk.block.text;
+          parts.set(chunk.index, part);
+        }
+      } else if (chunk.type === 'usage') {
+        usage = chunk.usage;
+      } else if (chunk.type === 'finish') {
+        finish = chunk.reason;
+      }
+    }
+  } catch (error) {
+    if (controller.signal.aborted) throw controller.signal.reason instanceof Error ? controller.signal.reason : new Error(String(controller.signal.reason ?? error));
+    throw error;
+  } finally {
+    clearTimeout(callTimer);
+    clearTimeout(firstTokenTimer);
+    signal?.removeEventListener('abort', onExternalAbort);
+    if (controller.signal.aborted && typeof iterator?.return === 'function') {
+      try { void Promise.resolve(iterator.return()).catch(() => {}); } catch { /* provider cleanup is best effort */ }
     }
   }
   if (finish !== undefined && finish.kind !== 'stop') {
@@ -253,7 +306,7 @@ async function streamPilotText(ctx, selection, system, prompt, signal, maxTokens
  * `ctx.llm.stream` is the only external dependency beyond the injected
  * model selection, making this handler testable with a fake ctx.
  */
-export function createPilotPolicy({ ctx, plan, selection, signal, log = () => {} }) {
+export function createPilotPolicy({ ctx, plan, selection, signal, log = () => {}, modelTimeouts = {} }) {
   const state = {
     history: [],
     modelCalls: 0,
@@ -264,24 +317,48 @@ export function createPilotPolicy({ ctx, plan, selection, signal, log = () => {}
     lastDecision: undefined,
     lastRawResponse: undefined,
     lastModelError: undefined,
+    stepsExecuted: 0,
   };
 
   async function handle(body) {
     if (body.lastResult !== undefined && body.lastResult !== null) {
       const last = state.history[state.history.length - 1];
-      if (last !== undefined && last.done !== true && last.result === undefined) last.result = body.lastResult;
+      if (last !== undefined && last.done !== true && last.result === undefined) {
+        last.result = body.lastResult;
+        const executed = Array.isArray(body.lastResult.steps) ? body.lastResult.steps.length : 0;
+        last.stepsExecuted = executed;
+        state.stepsExecuted += executed;
+      }
     }
+    const decisionBudgetMs = Number.isFinite(body.remainingMs)
+      ? Math.max(0, body.remainingMs)
+      : (modelTimeouts.callMs ?? PILOT_MODEL_LIMITS.callMs);
+    const decisionDeadline = Date.now() + decisionBudgetMs;
     let feedback = '';
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) {
+        const message = signal.reason instanceof Error ? signal.reason.message : 'Pilot model call aborted by the caller';
+        state.lastModelError = clip(message, 800);
+        return { type: 'fail', message: `Pilot model call failed: ${message}` };
+      }
       if (state.modelCalls >= plan.maxModelCalls) {
-        return { type: 'fail', message: `Pilot model-call budget exhausted after ${state.modelCalls} call(s); ${state.stepsCommitted} step(s) were requested.` };
+        return { type: 'fail', message: `Pilot model-call budget exhausted after ${state.modelCalls} call(s); ${state.stepsCommitted} step(s) were requested and ${state.stepsExecuted} executed.` };
       }
       const finalCall = state.modelCalls + 1 >= plan.maxModelCalls;
       const prompt = buildPilotPrompt(plan, state, body, { finalCall, feedback });
+      const remainingMs = decisionDeadline - Date.now();
+      if (remainingMs <= 0) {
+        const message = 'Pilot model budget exhausted before another attempt.';
+        state.lastModelError = message;
+        return { type: 'fail', message: `Pilot model call failed: ${message}` };
+      }
       state.modelCalls += 1;
       let reply;
       try {
-        reply = await streamPilotText(ctx, state.selection, PILOT_SYSTEM_PROMPT, prompt, signal, 4096);
+        reply = await streamPilotText(ctx, state.selection, PILOT_SYSTEM_PROMPT, prompt, signal, 4096, {
+          ...modelTimeouts,
+          remainingMs,
+        });
       } catch (error) {
         state.lastModelError = clip(error?.message ?? String(error), 800);
         return { type: 'fail', message: `Pilot model call failed: ${state.lastModelError}` };

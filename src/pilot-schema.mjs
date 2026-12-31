@@ -6,6 +6,7 @@ export const pilotDescription = [
   'Use it when the goal is clear but the exact UI path is uncertain: DeepDive observes the window, asks the configured DSH model for the next 1–6 steps via an internal model call, executes them with the same accessibility-first runner as deepdive_run, and repeats until done, blocked, or budgets run out. ',
   'The outer conversation still sees one tool call and one compact result with summary, evidence, executed steps, decisions, model usage, and timing. ',
   'Set maxSteps (total declarative steps, default 16, max 40), maxModelCalls (internal model calls, default 8, max 20), and timeoutMs (default 120000). ',
+  'Each internal model call is limited to 30 s total and 8 s to first output, capped by the remaining pilot budget; timed-out native reads report NATIVE_TIMEOUT and a timed-out getApp selection or mutating action reports ACTION_OUTCOME_UNKNOWN, which must not be retried blindly. ',
   'Pilot uses the same bounded step vocabulary as deepdive_run: click, fill, press, wait, expect, observe, scroll, screenshot. Fill is not for passwords or secrets. ',
   'It guides the primary app/window and can execute model-selected steps on named windows from windows; observations show the primary window. ',
   'A click locator missing from the accessibility tree can fall back to Windows OCR (vision default auto). ',

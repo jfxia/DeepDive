@@ -41,23 +41,43 @@ async function readJsonBody(request, maxBytes) {
 export async function startLocalBridge(handler, options = {}) {
   const token = randomBytes(24).toString('hex');
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY;
-  const server = http.createServer(async (request, response) => {
-    try {
-      if (request.method !== 'POST') {
-        sendJson(response, 405, { ok: false, error: { message: 'The DeepDive bridge accepts POST only' } });
-        return;
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? 5000;
+  const closeGraceMs = options.closeGraceMs ?? 500;
+  const active = new Set();
+  const server = http.createServer((request, response) => {
+    const controller = new AbortController();
+    let settle;
+    const entry = { controller, settled: new Promise(resolve => { settle = resolve; }) };
+    active.add(entry);
+    response.on('close', () => {
+      if (!response.writableEnded) controller.abort(new Error('DeepDive bridge client disconnected'));
+    });
+    void (async () => {
+      try {
+        if (request.method !== 'POST') {
+          sendJson(response, 405, { ok: false, error: { message: 'The DeepDive bridge accepts POST only' } });
+          return;
+        }
+        if (request.headers['x-deepdive-bridge'] !== token) {
+          sendJson(response, 403, { ok: false, error: { message: 'Invalid DeepDive bridge token' } });
+          return;
+        }
+        request.setTimeout(bodyTimeoutMs, () => request.destroy(new Error('DeepDive bridge request body timed out')));
+        const body = await readJsonBody(request, maxBodyBytes);
+        request.setTimeout(0);
+        const result = await handler(request.url ?? '/', body, { signal: controller.signal });
+        sendJson(response, 200, result ?? { ok: true });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+          sendJson(response, status, { ok: false, error: { message: error?.message ?? String(error), code: error?.code } });
+        }
+      } finally {
+        request.setTimeout(0);
+        active.delete(entry);
+        settle();
       }
-      if (request.headers['x-deepdive-bridge'] !== token) {
-        sendJson(response, 403, { ok: false, error: { message: 'Invalid DeepDive bridge token' } });
-        return;
-      }
-      const body = await readJsonBody(request, maxBodyBytes);
-      const result = await handler(request.url ?? '/', body);
-      sendJson(response, 200, result ?? { ok: true });
-    } catch (error) {
-      const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
-      sendJson(response, status, { ok: false, error: { message: error?.message ?? String(error), code: error?.code } });
-    }
+    })();
   });
   await new Promise((resolve, reject) => {
     const failed = error => reject(error);
@@ -74,12 +94,22 @@ export async function startLocalBridge(handler, options = {}) {
     token,
     port: address.port,
     async close() {
+      const closed = new Promise(resolve => server.close(() => resolve()));
+      for (const entry of active) entry.controller.abort(new Error('DeepDive bridge closed'));
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
+      if (active.size > 0) {
+        let drainTimer;
+        await Promise.race([
+          Promise.allSettled([...active].map(entry => entry.settled)),
+          new Promise(resolve => { drainTimer = setTimeout(resolve, closeGraceMs); }),
+        ]);
+        clearTimeout(drainTimer);
+      }
       await new Promise(resolve => {
-        const timer = setTimeout(resolve, 500);
+        const timer = setTimeout(resolve, closeGraceMs);
         timer.unref?.();
-        server.close(() => {
+        void closed.then(() => {
           clearTimeout(timer);
           resolve();
         });
@@ -98,7 +128,7 @@ export function createOcrHandler(options = {}) {
   const powershell = options.powershell ?? 'powershell.exe';
   const run = options.execFile ?? execFileAsync;
   if (typeof scriptPath !== 'string' || scriptPath === '') throw new Error('createOcrHandler requires a scriptPath');
-  return async (_url, body) => {
+  return async (_url, body, context = {}) => {
     if (platform !== 'win32') throw new Error('Windows OCR fallback is only available on Windows');
     const imagePath = body?.path;
     if (typeof imagePath !== 'string' || imagePath === '') throw Object.assign(new Error('Missing screenshot path'), { statusCode: 400 });
@@ -113,10 +143,14 @@ export function createOcrHandler(options = {}) {
     if (stat.size > 25 * 1024 * 1024) throw Object.assign(new Error('Screenshot is too large for OCR'), { statusCode: 413 });
     let stdout;
     try {
+      const execOptions = {
+        encoding: 'utf8', timeout: 10000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+        ...(context.signal === undefined ? {} : { signal: context.signal }),
+      };
       const result = await run(powershell, [
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', scriptPath, imagePath,
-      ], { encoding: 'utf8', timeout: 12000, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+      ], execOptions);
       stdout = result.stdout;
     } catch (error) {
       throw new Error(`Windows OCR helper failed: ${error?.message ?? String(error)}`);

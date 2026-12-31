@@ -118,7 +118,7 @@ assert.match(read('src/schema.mjs'), /keyboard macro/);
 assert.match(read('src/schema.mjs'), /showDiff/);
 assert.match(read('src/schema.mjs'), /Windows OCR/);
 assert.match(read('src/pilot-schema.mjs'), /deepdive_pilot/);
-assert.match(read('docs/BENCHMARK.md'), /34 mock-based tests/);
+assert.match(read('docs/BENCHMARK.md'), /47 mock-based tests/);
 assert.match(read('docs/BENCHMARK.md'), /DeepDive 1\.2\.0 P1 measurements/);
 assert.ok(read('README.md').includes('https://github.com/jfxia/DeepDive/releases'));
 assert.match(read('src/engine.mjs'), /normalized: true/);

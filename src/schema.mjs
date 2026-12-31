@@ -24,6 +24,7 @@ export const toolDescription = [
   'waitMode auto and poll use full accessibility reads (showDiff was not faster than full reads on the tested Windows provider); events opts into UIA change notifications for long waits. ',
   'Every provided until field must hold. Add a final observe {show: true, include?} when you need the resulting text or controls returned. ',
   'Never put passwords, verification codes, or other secrets in fill: supplied text is echoed (clipped) in the step summary and remains in session logs. ',
+  'Native calls are bounded: read-only timeouts report NATIVE_TIMEOUT; a timed-out getApp selection, click, fill, press, or other mutating action reports ACTION_OUTCOME_UNKNOWN because it may still complete, so inspect the application state before retrying. ',
   'A failure reports completed steps and visible control candidates; re-observe before retrying and do not replay uncertain input blindly.',
 ].join('');
 

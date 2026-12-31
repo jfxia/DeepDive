@@ -75,6 +75,12 @@ DeepDive 是一个面向 DeepSeek Harness 的 computer-use 宿主插件，可在
 
 每个步骤行末都有紧凑耗时拆分，例如 `(848 ms · read 370ms/2 · diff 474ms/3 · act 0ms · wait 3ms)`，其中 `read`/`diff` 分别表示毫秒数/完整读取次数与毫秒数/diff 探测次数。汇总的 `Timing:` 行还给出应用选择耗时及按原生动作类型统计的耗时，例如 `actions 2245 ms [invoke 2×/965ms, setValue 2×/1080ms, pressKey 1×/130ms]`。
 
+### 超时与不确定动作
+
+`timeoutMs` 是整个工作流的截止时间。原生辅助功能读取、`showDiff` 探测、截图、应用/窗口选择和输入动作还有各自的上限（5–20 秒），并始终受剩余工作流预算约束。只读调用未按时返回会以 `NATIVE_TIMEOUT` 失败。`getApp` 选择可能启动应用，因此它以及点击、填写、按键、滚动或其他写入动作超时时以 `ACTION_OUTCOME_UNKNOWN` 失败：动作可能仍会完成，因此重试前应先检查应用状态。DeepDive 不会自动重试超时动作。
+
+引擎通过每次调用专属的回环桥接发送仅含元数据的进度心跳：步骤序号、操作与名称、活动窗口目标、原生调用类型，以及它是否会修改界面。心跳不包含输入文本、定位器值或辅助功能内容。工作流截止时间、嵌套 `cua_run_code` 超时与 Host 安全保护按层级错开，使内层运行器有机会先返回结构化失败。如果外层调用或 Host 保护仍然超时，或程序结果不可读，错误会附带最后一次心跳（步骤、操作、原生调用及其距今时间），用于识别卡住的阶段。Host 安全保护超时时，即使嵌套派发器忽略取消，Host 也会停止等待并关闭桥接；此后仍在运行的派发器不受 DeepDive 控制。
+
 ### 键盘宏
 
 ```json
@@ -129,6 +135,7 @@ DeepDive 是一个面向 DeepSeek Harness 的 computer-use 宿主插件，可在
 - 预算：`maxSteps` 1–40/默认 16；`maxModelCalls` 1–20/默认 8；`timeoutMs` 1000–600000/默认 120000。每次决策调用都计数；最后一次调用会被要求给出 done 决策，如果它只给动作而没有完成，会被拒绝，不能静默超预算。
 - `done:true, success:false` 表示目标受阻。预算耗尽、无效决策、动作失败都会报告已完成步骤、决策历史、最后一次观察（有界）以及模型/计时信息。失败输入绝不自动重放。
 - Pilot 使用与 `deepdive_run` 相同的步骤词汇、定位器、键盘宏、等待方式及 OCR 点击回退，也可在动作中使用命名目标。自动观察仅覆盖主窗口。
+- 在单次 pilot 调用内，已选的能力、应用和窗口句柄会跨轮复用，窗口在首次观察后固定为 ID。每一轮仍会重新读取辅助功能树，因此模型思考前取得的树不会被当作当前证据复用。内部模型调用限制为总时长 30 秒、首次输出 8 秒，并受剩余 pilot 预算约束；DeepDive 会中止自己持有的流，即使 provider 忽略取消也会停止等待。
 - 配置的模型路由用量会被报告（`Model usage: input … · cache read … · output … · total …`）。内部 pilot 调用是真实的、计入用量的调用，会显示在会话工具活动中；pilot 提供的是适应性与便利，不是免费获得模型思考的途径。
 - 一次含两次内部调用的实测结果：`DeepDive Pilot completed: 5693 ms wall (pilot engine 5658 ms); 3 step(s) and 2 internal model call(s) inside one tool call.` 它点击自增两次，确认 `Count: 2`，并报告 `Model usage: input 2806 · cache read 512 · output 342 · total 3660`。
 
@@ -136,7 +143,7 @@ DeepDive 是一个面向 DeepSeek Harness 的 computer-use 宿主插件，可在
 
 `vision:"auto"`（默认）只作用于常规辅助功能轮询失败、且带 `name`/`text`（或字符串简写）的 **click** 定位器。运行器截取活动窗口，通过每次调用专属的回环桥接传递截图路径，让 Host 调用 Windows 自带的 OCR 引擎（`Windows.Media.Ocr`，当前用户语言配置；测试机的简体中文环境也能识别英文测试标签）。匹配结果按文本得分排序；最佳词语/短语矩形的中心被用于点击。最高分并列时以 `LOCATOR_AMBIGUOUS` 失败并返回 OCR 候选；`nth` 可按顺序选择 OCR 匹配。OCR 错字在一定编辑距离内（依长度 1–2）可容忍。
 
-这是尽力而为的视觉回退：不能调用 UIA 动作，不校验 `fill` 的值，也无法定位只有 `automationId`/角色而没有可见文本的控件。`vision:"off"` 完全关闭截图/OCR 工作。OCR 比辅助功能命中慢（一次实测 OCR 阶段约 3.1 s），所以只是最后手段。截图是会话日志中的普通 CUA 捕获；OCR 帮助程序只启动本地 PowerShell 并读取该截图及其临时副本，不读取其他文件。
+这是尽力而为的视觉回退：不能调用 UIA 动作，不校验 `fill` 的值，也无法定位只有 `automationId`/角色而没有可见文本的控件。`vision:"off"` 完全关闭截图/OCR 工作。OCR 比辅助功能命中慢（一次实测 OCR 阶段约 3.1 s），所以只是最后手段。帮助程序中的每次 WinRT 等待限制为 8 秒，Host 帮助进程为 10 秒，引擎请求最多 11 秒且始终受剩余工作流预算约束。桥接关闭或客户端断开时会取消帮助进程。截图是会话日志中的普通 CUA 捕获；OCR 帮助程序只启动本地 PowerShell 并读取该截图及其临时副本，不读取其他文件。
 
 ## 多窗口计划
 
@@ -158,7 +165,7 @@ DeepDive 是一个面向 DeepSeek Harness 的 computer-use 宿主插件，可在
 }
 ```
 
-目标在首次使用时才惰性选择；附加应用仍遵守现有 CUA 授权和审批规则。每个目标都单独保存新鲜树缓存、最后一次观察和 `showDiff` 监听状态。目标选择失败会报告命名目标与可选候选。`payload.windows` 列出打开过的每个目标；非主目标步骤带 `[window:second]` 标签。不带 `window` 的步骤使用主应用/窗口。
+目标在首次使用时才惰性选择；附加应用仍遵守现有 CUA 授权和审批规则。每个目标都单独保存新鲜树缓存和 `showDiff` 监听状态。`payload.observation` 是最近一次尚未被后续修改作废的显式 `observe {show:true}` 结果，并不按目标分别保存。目标选择失败会报告命名目标与可选候选。`payload.windows` 列出打开过的每个目标；非主目标步骤带 `[window:second]` 标签。不带 `window` 的步骤使用主应用/窗口。
 
 ## 结果与恢复
 
@@ -176,7 +183,7 @@ Observation from the last observe (66 elements, window "..."):
 
 如果下一步决策需要结果中的控件或文本，在末尾加 `observe {show:true, include:"…"}`。`screenshot {show:true}` 会在摘要后附带图片。
 
-失败时工具返回错误结果，包含失败步骤、错误码、已完成步骤、可见候选和计时。常见错误码：`LOCATOR_NOT_FOUND`、`LOCATOR_AMBIGUOUS`、`LOCATOR_INDEX`、`WAIT_TIMEOUT`、`EXPECTATION_FAILED`、`VALUE_UNSUPPORTED`、`FILL_UNVERIFIED`、`ACTION_UNSUPPORTED`、`VISION_INVOKE_UNSUPPORTED`、`APP_UNAVAILABLE`、`WINDOW_AMBIGUOUS`、`WINDOW_NOT_FOUND`、`WINDOW_TARGET_UNKNOWN`、`SESSION_LOCKED`、`BUDGET_EXHAUSTED`。Pilot 失败使用 `PILOT_BLOCKED` 或 `PILOT_FAILED`，并附带决策轨迹与最后观察。
+失败时工具返回错误结果，包含失败步骤、错误码、已完成步骤、可见候选和计时。常见错误码：`LOCATOR_NOT_FOUND`、`LOCATOR_AMBIGUOUS`、`LOCATOR_INDEX`、`WAIT_TIMEOUT`、`EXPECTATION_FAILED`、`VALUE_UNSUPPORTED`、`FILL_UNVERIFIED`、`ACTION_UNSUPPORTED`、`VISION_INVOKE_UNSUPPORTED`、`APP_UNAVAILABLE`、`WINDOW_AMBIGUOUS`、`WINDOW_NOT_FOUND`、`WINDOW_TARGET_UNKNOWN`、`SESSION_LOCKED`、`BUDGET_EXHAUSTED`、`NATIVE_TIMEOUT`、`ACTION_OUTCOME_UNKNOWN`。Pilot 失败使用 `PILOT_BLOCKED` 或 `PILOT_FAILED`，并附带决策轨迹与最后观察。
 
 ## 应用案例：把 Photoshop 水印清理封装为 Skill
 
@@ -215,7 +222,7 @@ DeepDive 承担了三类普通 shell 自动化做不到的工作：
 - 默认使用后台辅助功能动作。只有计划显式请求时才转发 `useSystemInput: true`；它仍需要 provider 权限和前台目标。DeepDive 从不自行调用 `app.activate()`。
 - `fill` 会在步骤摘要中回显输入文本（截断），因此不要用它填写密码或机密。密码框应使用原始 `cua_run_code`，或由模型生成已经可以安全出现在工具参数中的文本。
 - `verify:false` 可用于会掩盖、转换或有意在输入后导航离开的控件。其他情况下，`fill` 若无法核验（包括 `method:"set"` 以及控件消失）会失败，而不会宣称成功；显式未核验的填写会标注 `(unverified)`。
-- 截图、步骤参数、pilot 模型用量/决策轨迹、底层 CUA 派发都会记录在普通 DSH 会话日志中。插件在调用返回后不增加任何外部网络请求、存储、遥测或后台计时器。每次调用可能打开一个仅绑定 `127.0.0.1`、带随机 token 的临时 HTTP 桥接：沙箱内的 cua 程序用它完成内部 pilot 决策和 OCR 请求，调用结束即关闭。OCR 帮助程序使用本地 PowerShell/Windows OCR 进程及已捕获截图的临时副本。
+- 截图、步骤参数、pilot 模型用量/决策轨迹、底层 CUA 派发都会记录在普通 DSH 会话日志中。插件在调用返回后不增加任何外部网络请求、存储、遥测或后台计时器。每次调用可能打开一个仅绑定 `127.0.0.1`、带随机 token 的临时 HTTP 桥接：沙箱内的 cua 程序用它发送仅含元数据的进度心跳、完成内部 pilot 决策和 OCR 请求，调用结束即关闭。关闭桥接会中止在途处理器及 OCR 帮助进程。OCR 帮助程序使用本地 PowerShell/Windows OCR 进程及已捕获截图的临时副本。
 - Pilot 会把辅助功能观察和最近 pilot 历史发送给当前智能体配置的 DSH 模型路由；其内部模型调用计入用量并显示在结果决策轨迹/模型用量中。不要对包含不愿发送给该模型路由的机密的界面使用 pilot。
 - 声明式 runner 不覆盖：`deepdive_pilot` 有界决策之外的分支/循环、拖拽、任意坐标点击、剪贴板读取、对辅助功能树中不存在的控件执行 `fill`。OCR 点击回退是 Windows 专属的尽力而为功能；其他坐标工作请用原始 `cua_run_code`。
 - 插件要求原生工具根直接调用 `cua_run_code`。在只暴露 `run_code` 的 PTC-root 会话里，工具会报告组合要求而不是派发。
@@ -261,7 +268,7 @@ index.js              Cordis 插件入口（两次 ctx.tools.register 调用、�
 npm test
 ```
 
-也可直接运行 `node test/deepdive.test.mjs`。`node --test` CLI 会派生子进程，可能被 DSH 的 Windows 沙箱拒绝，因此 npm 脚本使用 Node 的进程内测试 runner 入口。34 项测试覆盖：单次调用正常路径；带中性默认值的 UIA 优先路由；setValue 回退；严格核验拒绝与显式未核验填写；聚焦输入；聚焦按键缓存失效；`fill.advance`；`press.keys` 宏；事件驱动等待及回退；单步计时；命名多窗口切换与校验；OCR 点击回退/模拟 OCR 坐标；`deepdive_pilot` 参数与决策校验；策略重试/最后一次调用拒绝/用量核算；进程内 pilot 观察—决策—动作循环及受阻结果路径；粘贴流程；延迟与稳定等待；歧义/nth；过期观察清理；窗口；锁定会话；校验；payload 提取；Host 图片转发；以及失败格式化。
+也可直接运行 `node test/deepdive.test.mjs`。`node --test` CLI 会派生子进程，可能被 DSH 的 Windows 沙箱拒绝，因此 npm 脚本使用 Node 的进程内测试 runner 入口。47 项测试覆盖：单次调用正常路径；带中性默认值的 UIA 优先路由；setValue 回退；严格核验拒绝与显式未核验填写；聚焦输入；聚焦按键缓存失效；`fill.advance`；`press.keys` 宏；事件驱动等待及回退；单步计时；命名多窗口切换与校验；OCR 点击回退/模拟 OCR 坐标；`deepdive_pilot` 参数与决策校验；策略重试/最后一次调用拒绝/用量核算；进程内 pilot 观察—决策—动作循环及受阻结果路径；挂起的原生读取、应用选择、动作与 `showDiff`；进度心跳；Host 安全保护硬返回与派发前取消；pilot 模型调用与 `post` 预算；应用/窗口句柄复用；桥接与 OCR 取消；粘贴流程；延迟与稳定等待；歧义/nth；过期观察清理；窗口；锁定会话；校验；payload 提取；Host 图片转发；以及失败格式化。
 
 `npm run check` 校验清单、资源、本地化元数据、详情文档与包文件闭包。
 

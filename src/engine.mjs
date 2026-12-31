@@ -5,12 +5,23 @@
  * with Function.prototype.toString() and sends it to the dedicated CUA program
  * runtime. Do not reference imports or module-scope helpers from inside it.
  */
-export async function engineMain(cua, plan, inspect) {
+export async function engineMain(cua, plan, inspect, runtime) {
   const started = Date.now();
   const now = () => Date.now();
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const budget = plan.timeoutMs ?? 90000;
   const overallDeadline = started + budget - 250;
+  const sharedSession = runtime?.session;
+  const NATIVE_TIMEOUTS = {
+    capabilities: 5000,
+    app: 15000,
+    windows: 15000,
+    window: 15000,
+    read: 12000,
+    watch: 5000,
+    screenshot: 12000,
+    action: 20000,
+  };
   const defaults = {
     locateTimeoutMs: plan.locateTimeoutMs ?? 1500,
     pollMs: plan.pollMs ?? 60,
@@ -75,6 +86,7 @@ export async function engineMain(cua, plan, inspect) {
     error: undefined,
   };
   const images = [];
+  let heartbeatSeq = 0;
 
   function err(code, message, extra) {
     const error = new Error(message);
@@ -88,6 +100,36 @@ export async function engineMain(cua, plan, inspect) {
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
   }
 
+  function heartbeat(phase, detail = {}) {
+    const bridge = plan.progressBridge;
+    if (bridge === undefined || typeof fetch !== 'function') return;
+    const event = {
+      seq: ++heartbeatSeq,
+      at: now(),
+      run: started,
+      elapsedMs: now() - started,
+      phase,
+      step: state.stepNo,
+      op: currentStep?.op,
+      name: currentStep?.name,
+      window: currentStep?.window ?? state.activeName,
+      ...detail,
+    };
+    try {
+      // Progress must never block or fail the workflow. It carries no typed
+      // text, locator values, or accessibility content.
+      const pending = fetch(`${bridge.url}/progress`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-deepdive-bridge': bridge.token },
+        body: JSON.stringify(event),
+        signal: AbortSignal.timeout(1500),
+      }).then(response => response.arrayBuffer()).catch(() => {});
+      void pending;
+    } catch {
+      // Diagnostics are best-effort only.
+    }
+  }
+
   function recordNative(kind, ms) {
     const bucket = state.actionStats[kind] ?? (state.actionStats[kind] = { count: 0, ms: 0 });
     bucket.count += 1;
@@ -95,10 +137,38 @@ export async function engineMain(cua, plan, inspect) {
     if (kind !== 'screenshot') state.actionMs += ms;
   }
 
-  async function timedNative(kind, fn) {
+  async function withNativeTimeout(kind, fn, limitMs, mutating) {
+    const remaining = overallDeadline - now();
+    const waitMs = Math.max(1, Math.min(limitMs, remaining));
+    heartbeat('native-start', { nativeKind: kind, mutating: mutating === true });
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            if (mutating === true) {
+              reject(err('ACTION_OUTCOME_UNKNOWN', `Native ${kind} did not return within ${waitMs} ms. The action may still complete, so its outcome is unknown; inspect the application state before retrying.`, {
+                kind, waitedMs: waitMs, timeoutMs: limitMs, outcome: 'unknown', mutating: true,
+              }));
+            } else {
+              reject(err('NATIVE_TIMEOUT', `Native ${kind} did not return within ${waitMs} ms; the read-only call was abandoned.`, {
+                kind, waitedMs: waitMs, timeoutMs: limitMs, outcome: 'not-completed', mutating: false,
+              }));
+            }
+          }, waitMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function timedNative(kind, fn, mutating = true) {
     const nativeStarted = now();
     try {
-      return await fn();
+      const limit = kind === 'screenshot' ? NATIVE_TIMEOUTS.screenshot : NATIVE_TIMEOUTS.action;
+      return await withNativeTimeout(kind, fn, limit, mutating);
     } finally {
       recordNative(kind, now() - nativeStarted);
     }
@@ -410,6 +480,55 @@ export async function engineMain(cua, plan, inspect) {
     target.diffArmed = state.diffArmed;
   }
 
+  async function selectApp(appKey) {
+    if (sharedSession?.apps?.has(appKey)) return sharedSession.apps.get(appKey);
+    const app = await withNativeTimeout('getApp', () => cua.getApp(appKey), NATIVE_TIMEOUTS.app, true);
+    if (sharedSession) {
+      if (sharedSession.apps === undefined) sharedSession.apps = new Map();
+      sharedSession.apps.set(appKey, app);
+    }
+    return app;
+  }
+
+  async function selectWindow(app, appKey, selector) {
+    const cache = sharedSession?.windows;
+    const explicitId = selector !== null && typeof selector === 'object' && selector.id !== undefined && selector.title === undefined
+      ? String(selector.id)
+      : (typeof selector === 'string' && cache?.has(`${appKey}\0${selector}`) ? selector : undefined);
+    if (explicitId !== undefined && cache?.has(`${appKey}\0${explicitId}`)) {
+      return cache.get(`${appKey}\0${explicitId}`);
+    }
+    let windows;
+    try {
+      windows = await withNativeTimeout('getWindows', () => app.getWindows(), NATIVE_TIMEOUTS.windows, false);
+    } catch (error) {
+      if (error?.ddCode !== undefined) throw error;
+      throw err('WINDOW_LIST_FAILED', `Could not list windows: ${error?.message ?? String(error)}`);
+    }
+    const chosen = chooseWindow(windows, selector);
+    const id = String(chosen.windowId);
+    const cacheKey = `${appKey}\0${id}`;
+    let cached = cache?.get(cacheKey);
+    if (cached === undefined) {
+      let win;
+      try {
+        win = await withNativeTimeout('getWindow', () => app.getWindow(chosen.windowId), NATIVE_TIMEOUTS.window, false);
+      } catch (error) {
+        if (error?.ddCode !== undefined) throw error;
+        throw err('WINDOW_SELECTION_FAILED', `Could not get window ${JSON.stringify(id)}: ${error?.message ?? String(error)}`);
+      }
+      cached = { win, window: { id, title: chosen.title ?? '', bounds: chosen.bounds ?? null } };
+      if (sharedSession) {
+        if (sharedSession.windows === undefined) sharedSession.windows = new Map();
+        sharedSession.windows.set(cacheKey, cached);
+      }
+    }
+    return {
+      win: cached.win,
+      window: { ...cached.window, title: chosen.title ?? cached.window.title, bounds: chosen.bounds ?? cached.window.bounds },
+    };
+  }
+
   async function openTarget(name) {
     const cfg = plan.windows?.[name];
     if (cfg === undefined) {
@@ -420,26 +539,20 @@ export async function engineMain(cua, plan, inspect) {
     const selectStarted = now();
     let app;
     try {
-      app = await cua.getApp(appKey);
+      app = await selectApp(appKey);
     } catch (error) {
+      if (error?.ddCode !== undefined) throw error;
       throw err('APP_UNAVAILABLE', `Could not select app ${JSON.stringify(appKey)} for window target "${name}": ${error?.message ?? String(error)}`);
     }
-    let windows;
+    let selected;
     try {
-      windows = await app.getWindows();
+      selected = await selectWindow(app, appKey, cfg.window);
     } catch (error) {
-      throw err('WINDOW_LIST_FAILED', `Could not list windows for window target "${name}" (${JSON.stringify(appKey)}): ${error?.message ?? String(error)}`);
-    }
-    let chosen;
-    try {
-      chosen = chooseWindow(windows, cfg.window);
-    } catch (error) {
+      if (['NATIVE_TIMEOUT', 'WINDOW_LIST_FAILED', 'WINDOW_SELECTION_FAILED'].includes(error?.ddCode)) throw error;
       throw err(error?.ddCode ?? 'WINDOW_ERROR', `Window target "${name}" (${JSON.stringify(appKey)}): ${error?.message ?? String(error)}`);
     }
-    const win = await app.getWindow(chosen.windowId);
-    const window = { id: String(chosen.windowId), title: chosen.title ?? '', bounds: chosen.bounds ?? null };
     state.appSelectMs += now() - selectStarted;
-    return { name, appKey, win, window, tree: '', elements: [], treeFresh: false, diffArmed: false };
+    return { name, appKey, win: selected.win, window: selected.window, tree: '', elements: [], treeFresh: false, diffArmed: false };
   }
 
   async function useTarget(name) {
@@ -466,13 +579,14 @@ export async function engineMain(cua, plan, inspect) {
     const readStarted = now();
     let raw;
     try {
-      raw = await state.win.getAccessibilityTree({
+      raw = await withNativeTimeout('getAccessibilityTree', () => state.win.getAccessibilityTree({
         maxElements: limits.maxElements,
         maxDepth: limits.maxDepth,
         details: opts.details ?? false,
-      });
+      }), NATIVE_TIMEOUTS.read, false);
     } catch (error) {
       state.treeFresh = false;
+      if (error?.ddCode !== undefined) throw error;
       throw err('READ_FAILED', `Accessibility read failed: ${error?.message ?? String(error)}`);
     }
     const elapsed = now() - readStarted;
@@ -481,8 +595,9 @@ export async function engineMain(cua, plan, inspect) {
     state.fullReads += 1;
     state.reads += 1;
     state.diffArmed = false;
-    state.tree = String(raw ?? '');
-    state.elements = parseTree(state.tree);
+    const nextTree = String(raw ?? '');
+    if (nextTree !== state.tree) state.elements = parseTree(nextTree);
+    state.tree = nextTree;
     state.treeFresh = true;
     return state;
   }
@@ -507,15 +622,16 @@ export async function engineMain(cua, plan, inspect) {
     const readStarted = now();
     let raw;
     try {
-      raw = await state.win.getAccessibilityTree({
+      raw = await withNativeTimeout('getAccessibilityTree', () => state.win.getAccessibilityTree({
         maxElements: limits.maxElements,
         maxDepth: limits.maxDepth,
         details: opts.details ?? false,
         showDiff: true,
-      });
+      }), opts.timeoutMs ?? NATIVE_TIMEOUTS.watch, false);
     } catch (error) {
       state.diffArmed = false;
       state.treeFresh = false;
+      if (error?.ddCode !== undefined) throw error;
       throw err('READ_FAILED', `Accessibility watch read failed: ${error?.message ?? String(error)}`);
     }
     const elapsed = now() - readStarted;
@@ -526,8 +642,8 @@ export async function engineMain(cua, plan, inspect) {
       state.fullReadMs += elapsed;
       state.fullReads += 1;
       state.diffArmed = true;
+      if (parsed.tree !== state.tree) state.elements = parseTree(parsed.tree);
       state.tree = parsed.tree;
-      state.elements = parseTree(state.tree);
       state.treeFresh = true;
       return { kind: 'full', elapsed };
     }
@@ -576,7 +692,7 @@ export async function engineMain(cua, plan, inspect) {
         }
         visionNote = `; visual fallback: ${visual.reason}`;
       } catch (error) {
-        if (error?.ddCode === 'LOCATOR_AMBIGUOUS') throw error;
+        if (['LOCATOR_AMBIGUOUS', 'NATIVE_TIMEOUT', 'BUDGET_EXHAUSTED'].includes(error?.ddCode)) throw error;
         visionNote = `; visual fallback failed: ${clip(error?.message ?? String(error), 280)}`;
       }
     }
@@ -641,19 +757,24 @@ export async function engineMain(cua, plan, inspect) {
     const shotStarted = now();
     let image;
     try {
-      image = await state.win.getScreenshot();
+      image = await withNativeTimeout('getScreenshot', () => state.win.getScreenshot(), NATIVE_TIMEOUTS.screenshot, false);
     } catch (error) {
+      if (error?.ddCode !== undefined) throw error;
       throw err('VISION_FAILED', `could not capture a screenshot: ${error?.message ?? String(error)}`);
     }
+    if (now() >= overallDeadline) throw err('BUDGET_EXHAUSTED', `DeepDive exhausted its ${budget} ms workflow budget before the OCR request`);
+    const ocrTimeoutMs = Math.max(1, Math.min(11000, overallDeadline - now()));
     let response;
     try {
       response = await fetch(`${plan.visionBridge.url}/vision/ocr`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-deepdive-bridge': plan.visionBridge.token },
         body: JSON.stringify({ path: image.path }),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(ocrTimeoutMs),
       });
     } catch (error) {
+      state.visionMs += now() - shotStarted;
+      if (now() >= overallDeadline) throw err('BUDGET_EXHAUSTED', `DeepDive exhausted its ${budget} ms workflow budget during OCR`, { visionTimeoutMs: ocrTimeoutMs });
       throw err('VISION_FAILED', `OCR bridge request failed: ${error?.message ?? String(error)}`);
     }
     let payload;
@@ -875,7 +996,7 @@ export async function engineMain(cua, plan, inspect) {
           // action), one showDiff read both returns the full observed tree
           // and opens the change subscription. Do not spend a separate full
           // read first.
-          const loaded = await watchRead({ details: false });
+          const loaded = await watchRead({ details: false, timeoutMs: Math.max(1, Math.min(NATIVE_TIMEOUTS.watch, deadline - now())) });
           if (loaded.kind === 'full') {
             needsEvaluation = true;
           } else {
@@ -912,18 +1033,10 @@ export async function engineMain(cua, plan, inspect) {
           ? `condition not met: ${failed.label}`
           : `tree has not stayed unchanged for ${until.stableMs} ms`;
         if (at >= deadline) timeout();
-        // Once the requested quiet period has elapsed, confirm with a fresh
-        // full read: missing UIA notifications alone are not proof of
-        // stability on every provider.
-        if (failed === undefined && until.stableMs !== undefined && (at - stableSince) >= until.stableMs) {
-          await readTree();
-          needsEvaluation = true;
-          continue;
-        }
         needsEvaluation = false;
       }
 
-      const watched = await watchRead({ details: false });
+      const watched = await watchRead({ details: false, timeoutMs: Math.max(1, Math.min(NATIVE_TIMEOUTS.watch, deadline - now())) });
       if (watched.kind === 'full') {
         needsEvaluation = state.tree !== lastSnapshot;
         if (!needsEvaluation) {
@@ -1284,7 +1397,7 @@ export async function engineMain(cua, plan, inspect) {
 
   async function doScreenshot(step) {
     const shotStarted = now();
-    const image = await timedNative('screenshot', () => state.win.getScreenshot());
+    const image = await timedNative('screenshot', () => state.win.getScreenshot(), false);
     const shotElapsed = now() - shotStarted;
     state.screenshotMs += shotElapsed;
     state.screenshots += 1;
@@ -1403,27 +1516,34 @@ export async function engineMain(cua, plan, inspect) {
   let currentStep;
   try {
     checkBudget();
-    const caps = await cua.getCapabilities();
+    let caps;
+    if (sharedSession?.capabilities !== undefined) {
+      caps = sharedSession.capabilities;
+    } else {
+      caps = await withNativeTimeout('getCapabilities', () => cua.getCapabilities(), NATIVE_TIMEOUTS.capabilities, false);
+      if (sharedSession) sharedSession.capabilities = caps;
+    }
     if (caps && caps.sessionLocked === true) {
       throw err('SESSION_LOCKED', 'The desktop session is locked; DeepDive will not send input. Ask the user to unlock it, then re-observe.');
     }
     const appStarted = now();
     let app;
     try {
-      app = await cua.getApp(plan.app);
+      app = await selectApp(plan.app);
     } catch (error) {
+      if (error?.ddCode !== undefined) throw error;
       throw err('APP_UNAVAILABLE', `Could not select or launch app ${JSON.stringify(plan.app)}: ${error?.message ?? String(error)}`);
     }
     state.app = app;
-    let windows;
+    let selected;
     try {
-      windows = await app.getWindows();
+      selected = await selectWindow(app, plan.app, plan.window);
     } catch (error) {
-      throw err('WINDOW_LIST_FAILED', `Could not list windows for ${JSON.stringify(plan.app)}: ${error?.message ?? String(error)}`);
+      if (error?.ddCode !== undefined) throw error;
+      throw err('WINDOW_LIST_FAILED', `Could not select a window for ${JSON.stringify(plan.app)}: ${error?.message ?? String(error)}`);
     }
-    const chosen = chooseWindow(windows, plan.window);
-    state.window = { id: String(chosen.windowId), title: chosen.title ?? '', bounds: chosen.bounds ?? null };
-    state.win = await app.getWindow(chosen.windowId);
+    state.window = selected.window;
+    state.win = selected.win;
     payload.window = { id: state.window.id, title: state.window.title };
     state.targets.set('main', {
       name: 'main', appKey: plan.app, win: state.win, window: state.window,
@@ -1436,6 +1556,7 @@ export async function engineMain(cua, plan, inspect) {
       currentStep = step;
       state.stepNo = index + 1;
       checkBudget();
+      heartbeat('step-start');
       const mark = timingMark();
       const targetName = step.window ?? 'main';
       await useTarget(targetName);
@@ -1451,6 +1572,7 @@ export async function engineMain(cua, plan, inspect) {
         ...info,
       });
       saveActiveTarget();
+      heartbeat('step-complete', { ms: delta.ms });
     }
     currentStep = undefined;
     payload.ok = true;
@@ -1459,6 +1581,7 @@ export async function engineMain(cua, plan, inspect) {
     payload.stats = makeStats();
     payload.timing = makeTiming(started);
   } catch (error) {
+    heartbeat('failed', { code: error?.ddCode ?? 'RUNNER_ERROR' });
     payload.ok = false;
     const extra = error?.ddExtra ?? {};
     payload.error = {
@@ -1466,6 +1589,11 @@ export async function engineMain(cua, plan, inspect) {
       message: clip(error?.message ?? String(error), 1200),
       ...(currentStep === undefined ? {} : { step: payload.steps.length + 1, op: currentStep.op, window: currentStep.window ?? 'main', ...(currentStep.name === undefined ? {} : { name: currentStep.name }) }),
       ...(Array.isArray(extra.candidates) && extra.candidates.length > 0 ? { candidates: extra.candidates.slice(0, 10) } : {}),
+      ...(extra.kind === undefined ? {} : {
+        nativeKind: extra.kind,
+        waitedMs: extra.waitedMs,
+        outcome: extra.outcome,
+      }),
       ...(payload.window === undefined && state.elements.length > 0 ? { candidates: outline(state.elements, 8) } : {}),
     };
     if (payload.window === undefined && state.window !== undefined) {

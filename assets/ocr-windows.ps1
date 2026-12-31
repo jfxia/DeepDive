@@ -13,7 +13,7 @@ $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-O
 function Await-WinRt($operation, $resultType) {
   $asTask = $asTaskGeneric.MakeGenericMethod($resultType)
   $netTask = $asTask.Invoke($null, @($operation))
-  $netTask.Wait(-1) | Out-Null
+  if (-not $netTask.Wait(8000)) { throw "Windows OCR operation timed out after 8000 ms" }
   $netTask.Result
 }
 $tempCopy = Join-Path $env:TEMP ('deepdive-ocr-' + [guid]::NewGuid().ToString('N') + '.img')
